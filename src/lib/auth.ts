@@ -587,23 +587,24 @@ export async function getAuthenticatedClient(workspaceIdentifier?: string): Prom
 // key it never exports. A replayed copy therefore stops working when it
 // expires, and Slack answers HTTP 403 although the session itself is fine. So a
 // profile that knows when its copy expires (login-auto records it) is renewed
-// shortly before: a headless login-auto for that workspace, in which Chrome
-// refreshes the cookie itself. A lock keeps concurrent slackcli processes from
+// once it has: a headless login-auto for that workspace, in which Chrome
+// refreshes the cookie itself. Not earlier: Chrome refreshes only an expired
+// cookie, and returns the same one before then (seen live 2026-12-23).
+// ponytail: a command still in flight at the expiry instant can get one 403;
+// add a renew-and-retry on 403 if that shows up in practice. A lock keeps concurrent slackcli processes from
 // opening the browser profile twice; the ones that wait use the renewed copy.
 // ---------------------------------------------------------------------------
 
-/** Renew this long before the replayed DBSC cookie expires. */
-const RENEW_MARGIN_MS = 5 * 60_000;
 /** Budget for the headless capture of one renewal. */
 const RENEW_TIMEOUT_MS = 90_000;
 /** A lock older than this was left by a process that died mid-renewal. */
 const RENEW_LOCK_STALE_MS = 3 * 60_000;
 
-/** Whether a profile's replayed DBSC cookie expires within the margin. */
+/** Whether a profile's replayed DBSC cookie has expired. */
 export function renewalDue(config: WorkspaceConfig, now = Date.now()): boolean {
   return config.auth_type === 'browser'
     && config.replay_expires_at !== undefined
-    && now >= config.replay_expires_at * 1000 - RENEW_MARGIN_MS;
+    && now >= config.replay_expires_at * 1000;
 }
 
 export interface RenewDeps {
@@ -628,8 +629,8 @@ function renewalFailed(config: WorkspaceConfig, reason: string): CliError {
 }
 
 /**
- * The profile to use: `config` itself, or, when its replayed DBSC cookie is
- * about to expire, the same workspace renewed through the login browser.
+ * The profile to use: `config` itself, or, once its replayed DBSC cookie has
+ * expired, the same workspace renewed through the login browser.
  * Throws instead of returning a copy that would only get HTTP 403.
  */
 export async function renewIfDue(key: string, config: WorkspaceConfig, deps: RenewDeps = {}): Promise<WorkspaceConfig> {
@@ -650,7 +651,7 @@ export async function renewIfDue(key: string, config: WorkspaceConfig, deps: Ren
     if (current && !renewalDue(current, now())) return current;
 
     const started = Date.now();
-    logger.info('Renewing the browser session for {workspace_id}: its DBSC cookie expires soon', {
+    logger.info('Renewing the browser session for {workspace_id}: its DBSC cookie expired', {
       workspace_id: config.workspace_id,
     });
     let result: AutoLoginResult;

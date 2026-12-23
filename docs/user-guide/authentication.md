@@ -131,10 +131,12 @@ Grid among them, bind the browser session to your machine: the `dbd` cookie
 lives about 30 minutes, and only the browser can renew it, by signing a
 challenge with a key it never exports. A copy that SlackCLI replays therefore
 stops working after about 30 minutes, and Slack answers HTTP 403 although the
-session itself is fine. `login-auto` records when that cookie expires. Five
-minutes before then, the next command renews the profile on its own: a headless
-`login-auto` for that workspace, in which Chrome renews the cookie. This adds a
-few seconds to that command, and the command prints nothing extra. Only one
+session itself is fine. `login-auto` records when that cookie expires. Once it
+has, the next command renews the profile on its own: a headless `login-auto`
+for that workspace, in which Chrome renews the cookie (about 5 seconds, added to
+that command, which prints nothing extra). Not earlier: Chrome renews only an
+expired cookie. A command still running at the moment the cookie expires can
+get one HTTP 403; run it again. Only one
 slackcli process renews at a time; the others wait and use the renewed copy. If
 renewal fails, the command stops with `auth_failed` before it sends anything;
 sign in again with `login-auto`. A profile from `parse-curl` cannot be renewed
