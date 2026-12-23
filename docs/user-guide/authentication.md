@@ -135,8 +135,10 @@ session itself is fine. `login-auto` records when that cookie expires. Once it
 has, the next command renews the profile on its own: a headless `login-auto`
 for that workspace, in which Chrome renews the cookie (about 5 seconds, added to
 that command, which prints nothing extra). Not earlier: Chrome renews only an
-expired cookie. A command still running at the moment the cookie expires can
-get one HTTP 403; run it again. Only one
+expired cookie. If Slack refuses a call anyway (HTTP 401 or 403), for example
+one still in flight as the cookie expires, the command renews the session once
+and sends that call again once, writes included: Slack refused it without
+acting on it. A call refused again after that fails with `auth_failed`. Only one
 slackcli process renews at a time; the others wait and use the renewed copy. If
 renewal fails, the command stops with `auth_failed` before it sends anything;
 sign in again with `login-auto`. A profile from `parse-curl` cannot be renewed

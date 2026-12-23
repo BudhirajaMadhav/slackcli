@@ -46,6 +46,14 @@ export interface SlackClientOptions {
    * through.
    */
   sdkRetries?: number;
+  /**
+   * Fork: renews the browser session and returns the renewed profile. With it,
+   * a browser call or Slack file download that Slack refuses with HTTP 401/403
+   * renews the session (at most once per client, shared by concurrent calls)
+   * and is sent again, once. Safe for writes too: Slack refused the request
+   * without acting on it.
+   */
+  renewSession?: () => Promise<WorkspaceConfig>;
 }
 
 /**
@@ -513,13 +521,15 @@ function assertFullReplay(config: BrowserAuthConfig): void {
 }
 
 export class SlackClient {
-  private readonly config: WorkspaceConfig;
+  private config: WorkspaceConfig;
   private readonly webClient?: WebClient;
   private readonly rateLimiter: RateLimiter;
   private readonly sleep: (ms: number) => Promise<void>;
   private readonly retryOptions: RetryOptions;
   // The only host the browser transport sends the session cookie and token to.
-  private readonly browserOrigin?: string;
+  private browserOrigin?: string;
+  private readonly renewSession?: () => Promise<WorkspaceConfig>;
+  private renewal?: Promise<void>;
 
   constructor(config: WorkspaceConfig, options: SlackClientOptions = {}) {
     this.config = config;
@@ -529,6 +539,7 @@ export class SlackClient {
       this.browserOrigin = browserOriginOf(config);
       assertFullReplay(config);
     }
+    this.renewSession = options.renewSession;
     this.rateLimiter = options.rateLimiter ?? slackRateLimiter;
     this.sleep = options.sleep ?? defaultSleep;
     this.retryOptions = resolveRetryOptions(options.retry);
@@ -572,11 +583,18 @@ export class SlackClient {
 
     let waitedMs = 0;
     let attempt = 1;
+    let resent = false;
     while (true) {
       try {
         return await this.rateLimiter.run(() => this.attempt(method, params, attempt));
       } catch (error: unknown) {
         if (!(error instanceof SlackTransportError)) throw error;
+        if (!resent && this.mayRenewAfter(error.httpStatus)) {
+          resent = true;
+          await this.renewSessionOnce(method);
+          attempt += 1;
+          continue;
+        }
         const decision = decideRetry({
           method,
           status: error.httpStatus,
@@ -599,6 +617,29 @@ export class SlackClient {
         attempt += 1;
       }
     }
+  }
+
+  // Fork: a refused browser session is renewed through `renewSession` when the
+  // client has one. That happens once per client, and calls refused at the same
+  // time share it; a call refused again after it fails as before.
+  private mayRenewAfter(httpStatus: number | undefined): boolean {
+    return this.config.auth_type === 'browser'
+      && this.renewSession !== undefined
+      && isBrowserSessionRejection(httpStatus);
+  }
+
+  private renewSessionOnce(method: string): Promise<void> {
+    this.renewal ??= (async () => {
+      logger.info('Slack refused the browser session on {method}; renewing it and sending again', { method });
+      const renewed = await (this.renewSession as () => Promise<WorkspaceConfig>)();
+      if (renewed.auth_type !== 'browser') throw new Error('Session renewal returned a non-browser profile');
+      // The renewed profile passes the same gates as any other.
+      const origin = browserOriginOf(renewed);
+      assertFullReplay(renewed);
+      this.config = renewed;
+      this.browserOrigin = origin;
+    })();
+    return this.renewal;
   }
 
   // One attempt of one call, run inside a rate-limiter slot.
@@ -1424,7 +1465,9 @@ export class SlackClient {
   // Fetch a Slack-hosted file with the configured authentication. Returning the
   // response lets callers either buffer textual content or stream binary bytes.
   async fetchFile(url: string): Promise<Response> {
-    let currentUrl = assertSlackFileUrl(url);
+    const firstUrl = assertSlackFileUrl(url);
+    let currentUrl = firstUrl;
+    let resent = false;
     for (let redirects = 0; redirects <= MAX_FILE_REDIRECTS; redirects += 1) {
       // Decided per hop: credentials go only to Slack hosts, never to a
       // redirected download host, and come back if a later hop returns to Slack.
@@ -1446,6 +1489,13 @@ export class SlackClient {
       }
 
       if (!response.ok) {
+        if (!resent && isSlackHost(currentUrl) && this.mayRenewAfter(response.status)) {
+          resent = true;
+          await this.renewSessionOnce('file download');
+          currentUrl = firstUrl;
+          redirects = -1; // the loop's increment starts the download over at 0
+          continue;
+        }
         throw new Error(`Download failed: HTTP ${response.status}`);
       }
 
