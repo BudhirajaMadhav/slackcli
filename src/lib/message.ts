@@ -1,3 +1,5 @@
+import { imageMessageSections, keptImageBlocks } from './broadcast-images.ts';
+import { slackErrorOf } from './command-errors.ts';
 import type { SlackClient } from './slack-client.ts';
 import type { SlackMessage } from '../types/index.ts';
 
@@ -18,12 +20,30 @@ export async function fetchMessage(
   timestamp: string,
 ): Promise<SlackMessage | undefined> {
   if (client.authType === 'browser') {
-    const response = await client.listMessages([{ channel: channelId, timestamps: [timestamp] }]);
-    const msgs = response.messages?.[channelId] || [];
-    return msgs[0];
+    try {
+      const response = await client.listMessages([{ channel: channelId, timestamps: [timestamp] }]);
+      const msgs = response.messages?.[channelId] || [];
+      return msgs[0];
+    } catch (err) {
+      // After an Enterprise Grid migration, messages.list refuses a workspace-level
+      // browser login while conversations.history still answers it (#597). Only
+      // top-level messages resolve that way; otherwise the original error stands.
+      if (slackErrorOf(err) !== 'team_is_restricted') throw err;
+      const message = await fetchTopLevelMessage(client, channelId, timestamp);
+      if (message) return message;
+      throw err;
+    }
   }
 
-  // Standard auth: can only resolve top-level messages.
+  return fetchTopLevelMessage(client, channelId, timestamp);
+}
+
+// Standard auth, and the browser fallback: can only resolve top-level messages.
+async function fetchTopLevelMessage(
+  client: SlackClient,
+  channelId: string,
+  timestamp: string,
+): Promise<SlackMessage | undefined> {
   const history = await client.getConversationHistory(channelId, {
     latest: timestamp,
     oldest: timestamp,
@@ -31,6 +51,44 @@ export async function fetchMessage(
     limit: 1,
   });
   return history.messages?.[0];
+}
+
+export interface EditPlan {
+  /** Text sections followed by the message's image blocks; undefined for a text-only edit. */
+  blocks?: Array<Record<string, unknown>>;
+  /** Set when the message could not be read, so the edit falls back to text only. */
+  warning?: string;
+}
+
+const TEXT_ONLY_FALLBACK = 'its images, if any, may be dropped by this text-only edit.';
+
+/**
+ * Plan the blocks for editing a message so its image blocks survive.
+ * chat.update rebuilds a message from what it is sent, so a text-only update
+ * removes the images. When the message has image blocks, the new text is sent
+ * as mrkdwn sections followed by those images. A message without images, or
+ * one that cannot be read, gets a text-only edit. A text too long for the
+ * block limits throws InvalidInputError before anything is written.
+ */
+export async function planMessageEdit(
+  client: SlackClient,
+  channelId: string,
+  timestamp: string,
+  text: string,
+): Promise<EditPlan> {
+  let message: SlackMessage | undefined;
+  try {
+    message = await fetchMessage(client, channelId, timestamp);
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error);
+    return { warning: `Could not read the message (${reason}); ${TEXT_ONLY_FALLBACK}` };
+  }
+  if (!message) {
+    return { warning: `Could not find the message to read its blocks; ${TEXT_ONLY_FALLBACK}` };
+  }
+  const images = keptImageBlocks(message.blocks);
+  if (images.length === 0) return {};
+  return { blocks: [...imageMessageSections(text, images.length), ...images] };
 }
 
 export interface DeletedMessageResult {

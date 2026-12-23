@@ -1,4 +1,4 @@
-import type { SlackClient } from './slack-client.ts';
+import type { SavedListFilter, SlackClient } from './slack-client.ts';
 import type { SavedItem, SavedItemUpdate, SlackUser } from '../types/index.ts';
 import { InvalidInputError } from './cli-errors.ts';
 import { parseDueTime } from './schedule-time.ts';
@@ -15,35 +15,89 @@ type ChannelGroup = { channel: string; timestamps: string[] };
 type MappedItems = { items: SavedItem[]; userIds: Set<string> };
 
 /**
- * Paginate through every saved item. The response shape tells us which auth
- * path served it: browser auth returns `saved_items`, standard auth `items`.
+ * The saved.list views that together hold the items in `state`. With no
+ * filter Slack returns only uncompleted items (saved and to-do), so completed
+ * ones need a second view (#438). `undefined` means no filter.
  */
-async function fetchAllSavedItems(
+export function savedListViews(state?: string): (SavedListFilter | undefined)[] {
+  if (state === 'completed') return ['completed'];
+  if (state) return [undefined];
+  return [undefined, 'completed'];
+}
+
+/** Where the pages of every view are collected, and what has been seen so far. */
+type SavedItemsAccumulator = { rawItems: any[]; seen: Set<string> };
+
+type FetchSavedOptions = { limit?: number; state?: string; onProgress?: ProgressCallback };
+
+/**
+ * Append one listSavedItems page to `acc` and report whether browser auth
+ * served it. Browser items are deduplicated by `item_id:ts`, because an item
+ * completed between two views can show up in both.
+ */
+function collectSavedPage(response: any, acc: SavedItemsAccumulator): boolean {
+  const isBrowserFormat = !!response.saved_items;
+  const pageItems = isBrowserFormat ? response.saved_items : (response.items || []);
+  for (const item of pageItems) {
+    if (isBrowserFormat) {
+      const key = `${item.item_id}:${item.ts}`;
+      if (acc.seen.has(key)) continue;
+      acc.seen.add(key);
+    }
+    acc.rawItems.push(item);
+  }
+  return isBrowserFormat;
+}
+
+/**
+ * Page through one saved.list view. Once `limit` is reached the items are
+ * truncated to it and no further page is requested.
+ */
+async function fetchSavedView(
   client: SlackClient,
-  options: { limit?: number; onProgress?: ProgressCallback },
-): Promise<{ rawItems: any[]; isBrowserFormat: boolean }> {
-  const rawItems: any[] = [];
+  filter: SavedListFilter | undefined,
+  acc: SavedItemsAccumulator,
+  options: FetchSavedOptions,
+): Promise<{ isBrowserFormat: boolean; limitReached: boolean }> {
+  const { rawItems } = acc;
   let isBrowserFormat = false;
   let cursor: string | undefined;
-
   do {
     const soFar = rawItems.length > 0 ? ` (${rawItems.length} so far)` : '';
     options.onProgress?.(`Fetching saved items${soFar}...`);
-    const response = await client.listSavedItems({ count: PAGE_SIZE, cursor });
+    const response = await client.listSavedItems({ count: PAGE_SIZE, cursor, filter });
 
-    isBrowserFormat = !!response.saved_items;
-    const pageItems = isBrowserFormat ? response.saved_items : (response.items || []);
-    rawItems.push(...pageItems);
-
+    isBrowserFormat = collectSavedPage(response, acc);
     cursor = response.response_metadata?.next_cursor || undefined;
 
     if (options.limit && rawItems.length >= options.limit) {
       rawItems.length = options.limit;
-      break;
+      return { isBrowserFormat, limitReached: true };
     }
   } while (cursor);
 
-  return { rawItems, isBrowserFormat };
+  return { isBrowserFormat, limitReached: false };
+}
+
+/**
+ * Paginate through every saved item in the views `state` needs. The response
+ * shape tells us which auth path served it: browser auth returns
+ * `saved_items`, standard auth `items` (stars.list has no views, so one pass).
+ */
+async function fetchAllSavedItems(
+  client: SlackClient,
+  options: FetchSavedOptions,
+): Promise<{ rawItems: any[]; isBrowserFormat: boolean }> {
+  const acc: SavedItemsAccumulator = { rawItems: [], seen: new Set<string>() };
+  let isBrowserFormat = false;
+
+  for (const filter of savedListViews(options.state)) {
+    const view = await fetchSavedView(client, filter, acc, options);
+    isBrowserFormat = view.isBrowserFormat;
+    if (view.limitReached || !isBrowserFormat) break;
+  }
+
+  return { rawItems: acc.rawItems, isBrowserFormat };
 }
 
 /** Group saved message timestamps by the channel they live in, preserving order. */
@@ -200,6 +254,8 @@ export async function enrichSavedItems(
   client: SlackClient,
   options: {
     limit?: number;
+    /** Fetch only the saved.list views holding this todo_state; callers still filter. */
+    state?: string;
     onProgress?: (message: string) => void;
   } = {},
 ): Promise<{ items: SavedItem[]; users: Map<string, SlackUser> }> {

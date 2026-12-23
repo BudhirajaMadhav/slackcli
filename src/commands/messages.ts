@@ -9,6 +9,7 @@ import {
 import { applyFields, fieldsOption, FIELDS_DESCRIPTION, FIELDS_FLAG } from '../lib/json-fields.ts';
 import {
   type ResolvedThreadTarget,
+  normalizeTimestamp,
   resolveMessageTarget,
   resolveThreadTarget,
   workspaceMismatchWarning,
@@ -26,14 +27,21 @@ import { CHANNEL_NAME_NOTE, describeCommand, USER_NAME_NOTE, type CommandHelp } 
 import { confirmWrite } from './usergroups.ts';
 import { failCommand } from '../lib/command-errors.ts';
 import { InvalidInputError, NotFoundError } from '../lib/cli-errors.ts';
-import { resolveIdentifier } from '../lib/name-resolver.ts';
+import { resolveIdentifier, resolveUserList, lazyClient, splitUserRefs } from '../lib/name-resolver.ts';
 import { resolveMessageText } from '../lib/message-input.ts';
 import { parseScheduleTime } from '../lib/schedule-time.ts';
-import { deleteMessage, removeReaction } from '../lib/message.ts';
+import { deleteMessage, planMessageEdit, removeReaction } from '../lib/message.ts';
+import { resolvePostThread } from '../lib/thread-parent.ts';
+import {
+  broadcastImageSections, postBroadcastImageMessage, uploadBroadcastImages, waitForBroadcastImages,
+} from '../lib/broadcast-images.ts';
 
 // Help text shared by several commands below.
 const THREAD_TS_NOTE =
   '--thread-ts takes 1712345678.123456 or p1712345678123456.';
+const REPLY_LINK_NOTE =
+  'A link to a reply targets its parent thread. Without ?thread_ts= in the link, that costs one ' +
+  'conversations.replies lookup (also on --dry-run); if the lookup fails, the link\'s own timestamp is used.';
 const PERMALINK_MESSAGE_NOTE =
   '--permalink replaces --channel-id and --timestamp and must be a message link.';
 const MESSAGE_TARGET_TEXT =
@@ -69,14 +77,19 @@ const HELP = {
       'slackcli messages send --recipient-id C0123456789 --message "Deploy done"',
       'slackcli messages send --recipient-id="#general" --message "Deploy done"',
       'slackcli messages send --permalink https://acme.slack.com/archives/C0123456789/p1712345678123456 --message "Fixed"',
+      'slackcli messages send --permalink https://acme.slack.com/archives/C0123456789/p1712345678123456 --message "Fixed" --broadcast',
+      'slackcli messages send --recipient-id C0123456789 --thread-ts 1712345678.123456 --message "Results" --broadcast --file ./chart.png --json',
       'slackcli messages send --recipient-id U0123456789 --message-file ./note.md --json',
+      'slackcli messages send --users U0123456789,U0456789012 --message "Shared heads-up"',
       'slackcli messages send --recipient-id C0123456789 --message-file - < ./report.txt',
       'slackcli messages send --recipient-id C0123456789 --message "Charts" --file a.png --file b.png --file c.pdf',
+      'slackcli messages send --recipient-id C0123456789 --message "Build https://ci.example.com/42" --no-unfurl',
       'slackcli messages send --recipient-id C0123456789 --message "Deploy done" --dry-run',
     ],
     json:
       '{ channel_id, ts, permalink? } for a post; ' +
-      '{ channel_id, file_id, file_ids } with --file (file_id is the first of file_ids). ' +
+      '{ channel_id, file_id, file_ids } with --file alone (file_id is the first of file_ids); ' +
+      '{ channel_id, ts, thread_ts, file_ids, permalink? } with --broadcast --file. ' +
       'permalink is omitted when its lookup fails. channel_id is always the resolved ID.',
     notes: [
       RECIPIENT_NOTE,
@@ -85,15 +98,27 @@ const HELP = {
       THREAD_TS_NOTE,
       '--permalink replaces --recipient-id and --thread-ts: a message link replies in its thread, ' +
         'a channel link posts to the channel.',
+      REPLY_LINK_NOTE,
       'One of --message or --message-file is required; they are mutually exclusive. ' +
-        'With --file the text becomes the file comment.',
+        'With --file alone the text becomes the file comment.',
       STDIN_NOTE,
       '--file is repeatable: pass it once per attachment (--file a.png --file b.png) to share ' +
         'several files in ONE message. It is all-or-nothing — if any file fails, the error names ' +
         'which one and at which step, and no message is posted.',
       '--blocks cannot be combined with --file; the message text is the notification fallback.',
+      '--broadcast also shows a thread reply in the channel (Slack\'s "Also send to #channel"). ' +
+        'It needs a thread (--thread-ts or a message --permalink). With --file, PNG, JPEG, GIF and WebP ' +
+        'images appear below the text in the same reply.',
+      'A dry run of an image broadcast shows image blocks with null file IDs. If the send fails after ' +
+        'upload, the error reports the known IDs of files that may remain in Slack.',
+      '--no-unfurl posts with unfurl_links=false and unfurl_media=false so links stay clickable but ' +
+        'render no preview card. It applies to text and --blocks posts and cannot be combined with --file.',
       'Sends immediately, with no confirmation prompt.',
-      'A dry run to a user ID does not open the DM; it previews the user as the target.',
+      '--users opens (or resumes) a multi-person DM (group DM / MPIM) and posts to it: user IDs, ' +
+        '@handles or emails, comma- or space-separated, 1-8 of them (more than one makes an MPIM, ' +
+        'one is a 1:1 DM). It cannot be combined with --recipient-id or --permalink.',
+      'A dry run to a user ID does not open the DM; it previews the user as the target. ' +
+        '--users previews a group_dm target carrying the user set, also without opening it.',
     ],
     dryRun: true,
   },
@@ -156,6 +181,8 @@ const HELP = {
       MESSAGE_TEXT_NOTE,
       STDIN_NOTE,
       'Edits immediately, with no confirmation prompt.',
+      'Image blocks (from --broadcast --file) are kept: the new text is sent as sections followed by the images. ' +
+        'If the message cannot be read first, a warning is printed and only the text is sent.',
     ],
     dryRun: true,
   },
@@ -187,7 +214,8 @@ const HELP = {
     fields: 'each item of drafts',
     description:
       'List the authenticated user\'s active drafts, ' +
-      'excluding deleted and already-sent ones. Use it to find the draft ID for send-draft or delete-draft.',
+      'excluding deleted and already-sent ones and drafts with no recipient yet. ' +
+      'Use it to find the draft ID for send-draft or delete-draft.',
     examples: [
       'slackcli messages list-drafts',
       'slackcli messages list-drafts --limit 25 --json',
@@ -216,6 +244,7 @@ const HELP = {
       THREAD_TS_NOTE,
       '--permalink replaces --recipient-id and --thread-ts: a message link drafts a reply in its thread, ' +
         'a channel link drafts in the channel.',
+      REPLY_LINK_NOTE,
       MESSAGE_TEXT_NOTE,
       STDIN_NOTE,
       'Creates the draft immediately, with no confirmation prompt.',
@@ -288,6 +317,7 @@ const HELP = {
       THREAD_TS_NOTE,
       '--permalink replaces --recipient-id and --thread-ts: a message link schedules a reply in its thread, ' +
         'a channel link schedules in the channel.',
+      REPLY_LINK_NOTE,
       MESSAGE_TEXT_NOTE,
       STDIN_NOTE,
       'With --blocks the message text is the notification fallback.',
@@ -457,7 +487,9 @@ async function resolveRecipient(
   warnOnWorkspaceMismatch(client, target.workspace);
 
   const recipientId = await resolveTargetArg(client, options.recipientId, target.channelId, '--recipient-id', spinner);
-  return { client, recipientId, target };
+  // A message link without ?thread_ts= may name a reply: post under its parent (#482).
+  if (target.mayBeReply) spinner.text = 'Resolving thread...';
+  return { client, recipientId, target: await resolvePostThread(client, recipientId, target) };
 }
 
 // The conversation to post in: a user ID (starts with U) needs its DM opened.
@@ -466,6 +498,201 @@ async function openRecipient(client: SlackClient, recipientId: string, spinner: 
   spinner.text = 'Opening direct message...';
   const dmResponse = await client.openConversation(recipientId);
   return dmResponse.channel.id;
+}
+
+// Resolve the --users value into user IDs, reusing the SAME convention as
+// `conversations members add` (<users...>): IDs, @handles or emails, comma- or
+// space-separated, via splitUserRefs + resolveUserList. Then enforce the only
+// MPIM-specific limit: Slack's conversations.open takes 1-8 users (the caller's
+// own ID is added by Slack and must not be passed). Throws InvalidInputError on
+// an empty/oversized set so the command fails loudly, never posting to the
+// wrong place.
+async function resolveGroupDmIds(
+  client: ReturnType<typeof lazyClient>,
+  raw: string,
+): Promise<string[]> {
+  const refs = splitUserRefs([raw]);
+  if (refs.length === 0) {
+    throw new InvalidInputError('--users needs at least one user', 'Pass user IDs, @handles or emails, e.g. --users U0123,U0456.');
+  }
+  if (refs.length > 8) {
+    throw new InvalidInputError(`--users accepts at most 8 users (got ${refs.length})`, 'Slack multi-person DMs are limited to 8 members (plus you).');
+  }
+  return resolveUserList(client.get, refs, '--users');
+}
+
+// Open (or resume) the MPIM / group DM for a set of user IDs and return its
+// channel ID. conversations.open is idempotent: the same user set returns the
+// same channel. On a token that cannot open it, the Slack error
+// (enterprise_is_restricted / missing_scope) propagates — we never silently
+// fall back to individual DMs.
+async function openGroupDm(client: SlackClient, ids: string[], spinner: ReturnType<typeof ora>): Promise<string> {
+  spinner.text = ids.length > 1 ? 'Opening group DM...' : 'Opening direct message...';
+  const response = await client.openConversation(ids.join(','));
+  return response.channel.id;
+}
+
+// Where `messages send` posts: a group DM for --users, else the single
+// recipient of --recipient-id / --permalink.
+interface SendTarget {
+  client: SlackClient;
+  recipientId: string;
+  target: ResolvedThreadTarget;
+  groupDmIds?: string[];
+}
+
+// --users opens (or resumes) a multi-person DM for a set of users and posts
+// there. It is mutually exclusive with --recipient-id and --permalink; we
+// reject the combination here (not via Commander .conflicts) so a --json
+// caller gets the structured invalid_input object through failCommand. When
+// set, resolve the user set, open the MPIM up front, and reuse the normal post
+// path with that channel ID as the recipient. Otherwise the existing
+// single-recipient path runs.
+async function resolveSendTarget(
+  options: { users?: string; permalink?: string; recipientId?: string; threadTs?: string; workspace?: string; dryRun?: boolean },
+  spinner: ReturnType<typeof ora>,
+): Promise<SendTarget> {
+  if (!options.users) return resolveRecipient(options, spinner);
+
+  if (options.recipientId || options.permalink) {
+    throw new InvalidInputError(
+      '--users cannot be combined with --recipient-id or --permalink',
+      'Use --users for a multi-person DM, or --recipient-id / --permalink for a single channel/user — not both.',
+    );
+  }
+  const lazy = lazyClient(() => getAuthenticatedClient(options.workspace));
+  const groupDmIds = await resolveGroupDmIds(lazy, options.users);
+  const client = await lazy.get();
+  // No channel/permalink to resolve for a group DM — the recipient is
+  // the user set. Build the thread target directly (threadTs only);
+  // the channelId is filled from the opened MPIM below.
+  const target: ResolvedThreadTarget = {
+    channelId: '',
+    threadTs: options.threadTs ? normalizeTimestamp(options.threadTs, '--thread-ts') : undefined,
+  };
+  // In a dry run we do NOT open the MPIM; the preview uses a dedicated
+  // group_dm target built from groupDmIds. Only the real path opens the
+  // conversation and yields a channel id to post to.
+  const recipientId = options.dryRun ? '' : await openGroupDm(client, groupDmIds, spinner);
+  return { client, recipientId, target, groupDmIds };
+}
+
+// --broadcast only means something on a thread reply. Checked on the flags
+// before any Slack call (so --users does not open a group DM first), and again
+// on the resolved target, since a --permalink may be a channel link.
+const BROADCAST_HINT = 'Pass --thread-ts or a message --permalink to reply in a thread, or drop --broadcast.';
+
+function requireBroadcastThread(broadcast: boolean | undefined, threadTs: string | undefined): void {
+  if (broadcast && !threadTs) {
+    throw new InvalidInputError('--broadcast needs a thread reply', BROADCAST_HINT);
+  }
+}
+
+// Slack unfurls links and media by default; --no-unfurl turns both off.
+const NO_UNFURL = { unfurl_links: false, unfurl_media: false } as const;
+
+// The post fields of a `messages send` dry run, passed as one object so a
+// swapped boolean cannot silently change the preview.
+interface SendPayloadInput {
+  filePaths?: string[];
+  message: string;
+  blocks?: Array<Record<string, unknown>>;
+  imageSections?: Array<Record<string, unknown>>;
+  broadcast?: boolean;
+  noUnfurl: boolean;
+}
+
+// The dry-run payload of `messages send`: the files to upload, or the text post.
+async function buildSendDryRunPayload(input: SendPayloadInput): Promise<Record<string, unknown>> {
+  const { filePaths, message, blocks, imageSections, broadcast, noUnfurl } = input;
+  if (!filePaths) {
+    return { text: message, blocks, reply_broadcast: broadcast || undefined, ...(noUnfurl ? NO_UNFURL : {}) };
+  }
+
+  const files = await Promise.all(filePaths.map((p: string) => checkUploadFile(p)));
+  // Additive shape: keep the original single-file `file`/`file_size`
+  // (now the FIRST file) so existing consumers keep working, and add
+  // the full `files` list plus the total size.
+  return {
+    file: filePaths[0],
+    file_size: files[0].size,
+    files: filePaths,
+    total_size: files.reduce((sum, f) => sum + f.size, 0),
+    ...(imageSections
+      ? {
+        text: message,
+        blocks: [...imageSections, ...files.map(({ filename }) => ({
+          type: 'image', slack_file: { id: null }, alt_text: filename,
+        }))],
+        reply_broadcast: true,
+      }
+      : { comment: message }),
+  };
+}
+
+async function emitSendDryRun(
+  { client, recipientId, target, groupDmIds }: SendTarget,
+  input: SendPayloadInput,
+  json: boolean,
+  spinner: ReturnType<typeof ora>,
+): Promise<void> {
+  const payload = await buildSendDryRunPayload(input);
+  spinner.stop();
+  // A group DM previews as its own kind carrying the user set, with no
+  // name lookup (a users.info on a comma list can only fail, and a
+  // script reading target.id must not get a comma string — see #458).
+  const previewTarget = groupDmIds
+    ? { kind: 'group_dm', ids: groupDmIds, thread_ts: target.threadTs }
+    : recipientTarget(recipientId, target.threadTs);
+  emitDryRun(
+    await buildPreview(client, 'send message', previewTarget, payload, { lookupName: !groupDmIds }),
+    json,
+  );
+}
+
+async function sendFiles(
+  client: SlackClient,
+  channelId: string,
+  filePaths: string[],
+  message: string,
+  target: ResolvedThreadTarget,
+  json: boolean,
+  spinner: ReturnType<typeof ora>,
+): Promise<void> {
+  const upload = await client.uploadFilesExternal(channelId, filePaths, {
+    initial_comment: message,
+    thread_ts: target.threadTs,
+  });
+
+  spinner.succeed('Message sent successfully!');
+  if (json) {
+    // The upload flow returns the attached files, not a message ts, so
+    // this branch cannot offer ts/permalink the way a post can.
+    // Additive shape: always emit `file_ids`, and keep `file_id` as the
+    // first one so single-file consumers keep working unchanged.
+    const ids = upload.files?.map((f) => f.id) ?? [];
+    writeJson({ channel_id: channelId, file_id: ids[0], file_ids: ids });
+  } else {
+    const count = upload.files?.length ?? filePaths.length;
+    success(count === 1 ? 'File uploaded successfully' : `${count} files uploaded successfully`);
+  }
+}
+
+async function emitSendReceipt(
+  client: SlackClient,
+  receipt: { channel_id: string; ts: string; thread_ts?: string; file_ids?: string[] },
+  json: boolean,
+  spinner: ReturnType<typeof ora>,
+): Promise<void> {
+  spinner.succeed('Message sent successfully!');
+  if (json) {
+    writeJson({
+      ...receipt,
+      ...(await permalinkField(client, receipt.channel_id, receipt.ts)),
+    });
+  } else {
+    success(`Message timestamp: ${receipt.ts}`);
+  }
 }
 
 // The scheduled-message commands refuse browser session tokens before any
@@ -495,6 +722,15 @@ export function createMessagesCommand(): Command {
   // Send message
   describeCommand(messages.command('send'), HELP.send)
     .option('--recipient-id <id>', 'Channel/user ID, Slack URL, #channel, @handle or email')
+    // Open (or resume) a multi-person DM (MPIM / group DM) and post ONE message
+    // all recipients see in a single shared private thread. Takes user IDs,
+    // @handles or emails, comma- or space-separated — the same <users...>
+    // convention as `conversations members add`. 2-8 users make an MPIM; a
+    // single user is a 1:1 DM. Mutually exclusive with --recipient-id and
+    // --permalink; the conflict and the 1-8 count are enforced in the action
+    // through failCommand(InvalidInputError) so --json callers get the
+    // structured `invalid_input` object (not Commander's plain-text conflict).
+    .option('--users <list>', 'User IDs, @handles or emails (comma- or space-separated) for a multi-person DM (group DM / MPIM)')
     .option('--message <text>', 'Message text content')
     .addOption(
       new Option('--message-file <path>', 'Read the message text from a UTF-8 file, or stdin with -')
@@ -513,86 +749,76 @@ export function createMessagesCommand(): Command {
       new Option('--blocks <json|@file>', 'Block Kit JSON array, inline or loaded from @file')
         .conflicts('file')
     )
+    .option('--broadcast', 'Also send the thread reply to the channel (needs a thread; images only with --file)')
+    .addOption(
+      // Commander stores the negated flag as options.unfurl (default true).
+      new Option('--no-unfurl', 'Suppress link and media preview cards (text/--blocks posts, not --file)')
+        .conflicts('file')
+    )
     .option('--workspace <id|name>', 'Workspace to use')
     .option('--json', 'Output the delivered message as JSON', false)
     .option(DRY_RUN_FLAG, DRY_RUN_DESCRIPTION, false)
     .action(async (options) => {
       const spinner = ora('Sending message...').start();
+      let unsharedFileIds: string[] | undefined;
 
       try {
+        requireBroadcastThread(options.broadcast, options.threadTs || options.permalink);
         const message = await resolveMessageText(options);
         const blocks = options.blocks ? await parseBlocksInput(options.blocks) : undefined;
-        const { client, recipientId, target } = await resolveRecipient(options, spinner);
-
-        // --file is repeatable, so options.file is a string[] (or undefined).
+        // Validate before resolving the target, which may open a group DM.
         const filePaths: string[] | undefined = options.file;
+        const imageSections = options.broadcast && filePaths ? broadcastImageSections(message, filePaths) : undefined;
+
+        const send = await resolveSendTarget(options, spinner);
+        requireBroadcastThread(options.broadcast, send.target.threadTs);
 
         if (options.dryRun) {
-          let payload: Record<string, unknown>;
-          if (filePaths) {
-            const files = await Promise.all(filePaths.map((p: string) => checkUploadFile(p)));
-            // Additive shape: keep the original single-file `file`/`file_size`
-            // (now the FIRST file) so existing consumers keep working, and add
-            // the full `files` list plus the total size.
-            payload = {
-              file: filePaths[0],
-              file_size: files[0].size,
-              files: filePaths,
-              total_size: files.reduce((sum, f) => sum + f.size, 0),
-              comment: message,
-            };
-          } else {
-            payload = { text: message, blocks };
-          }
-          spinner.stop();
-          emitDryRun(
-            await buildPreview(client, 'send message', recipientTarget(recipientId, target.threadTs), payload, { lookupName: true }),
-            options.json,
-          );
+          const input: SendPayloadInput = {
+            filePaths,
+            message,
+            blocks,
+            imageSections,
+            broadcast: options.broadcast,
+            noUnfurl: options.unfurl === false,
+          };
+          await emitSendDryRun(send, input, options.json, spinner);
           return;
         }
 
-        const channelId = await openRecipient(client, recipientId, spinner);
+        const { client, target } = send;
+        const channelId = await openRecipient(client, send.recipientId, spinner);
 
         spinner.text = 'Sending message...';
-        if (filePaths) {
-          const upload = await client.uploadFilesExternal(channelId, filePaths, {
-            initial_comment: message,
-            thread_ts: target.threadTs,
-          });
-
-          spinner.succeed('Message sent successfully!');
-          if (options.json) {
-            // The upload flow returns the attached files, not a message ts, so
-            // this branch cannot offer ts/permalink the way a post can.
-            // Additive shape: always emit `file_ids`, and keep `file_id` as the
-            // first one so single-file consumers keep working unchanged.
-            const ids = upload.files?.map((f) => f.id) ?? [];
-            writeJson({ channel_id: channelId, file_id: ids[0], file_ids: ids });
-          } else {
-            const count = upload.files?.length ?? filePaths.length;
-            success(count === 1 ? 'File uploaded successfully' : `${count} files uploaded successfully`);
-          }
+        if (filePaths && !imageSections) {
+          await sendFiles(client, channelId, filePaths, message, target, options.json, spinner);
           return;
         }
 
-        const response = await client.postMessage(channelId, message, {
+        const post = {
           thread_ts: target.threadTs,
           blocks,
-        });
-
-        spinner.succeed('Message sent successfully!');
-        if (options.json) {
-          writeJson({
-            channel_id: channelId,
-            ts: response.ts,
-            ...(await permalinkField(client, channelId, response.ts)),
-          });
-        } else {
-          success(`Message timestamp: ${response.ts}`);
+          ...(options.broadcast ? { reply_broadcast: true } : {}),
+          ...(options.unfurl === false ? NO_UNFURL : {}),
+        };
+        if (filePaths && imageSections) {
+          unsharedFileIds = await uploadBroadcastImages(client, filePaths);
+          const imageBlocks = await waitForBroadcastImages(client, filePaths, unsharedFileIds);
+          post.blocks = [...imageSections, ...imageBlocks];
         }
+
+        const response = unsharedFileIds
+          ? await postBroadcastImageMessage(client, channelId, message, post)
+          : await client.postMessage(channelId, message, post);
+        const receipt = {
+          channel_id: channelId,
+          ts: response.ts,
+          ...(unsharedFileIds ? { thread_ts: target.threadTs, file_ids: unsharedFileIds } : {}),
+        };
+        unsharedFileIds = undefined;
+        await emitSendReceipt(client, receipt, options.json, spinner);
       } catch (err: any) {
-        failCommand(err, { json: options.json, spinner, context: 'Failed to send message' });
+        failCommand(err, { json: options.json, spinner, context: 'Failed to send message', unsharedFileIds });
       }
     });
 
@@ -726,6 +952,13 @@ export function createMessagesCommand(): Command {
         const client = await getAuthenticatedClient(options.workspace);
         warnOnWorkspaceMismatch(client, target.workspace);
         const channelId = await resolveTargetArg(client, options.channelId, target.channelId, '--channel-id', spinner);
+        // Read the message first so an edit keeps its image blocks (#591).
+        const { blocks, warning: readWarning } = await planMessageEdit(client, channelId, target.timestamp, message);
+        if (readWarning) {
+          spinner.stop();
+          warning(readWarning);
+          spinner.start();
+        }
 
         if (options.dryRun) {
           spinner.stop();
@@ -734,7 +967,7 @@ export function createMessagesCommand(): Command {
               client,
               'edit message',
               { kind: 'message', id: channelId, ts: target.timestamp },
-              { text: message },
+              blocks ? { text: message, blocks } : { text: message },
               { lookupName: true },
             ),
             options.json,
@@ -746,6 +979,7 @@ export function createMessagesCommand(): Command {
           channelId,
           target.timestamp,
           message,
+          blocks,
         );
 
         spinner.succeed('Message updated successfully!');

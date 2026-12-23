@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from 'bun:test';
+import { afterEach, describe, expect, it, spyOn } from 'bun:test';
 import { resetSync, type LogRecord } from '@logtape/logtape';
 import { configureLogging } from './logger';
 import {
@@ -10,9 +10,15 @@ import {
   slackOriginFromApiUrl,
   isSlackWorkspaceUrl,
   browserRequestFrom,
+  slackWorkspaceOrigin,
   SLACK_CLIENT_URL,
+  requestBrowserClose,
+  openBrowserSession,
+  BROWSER_EXIT_GRACE_MS,
 } from './browser-auth';
+import * as launcher from './browser-launcher';
 import { isSafeStartUrl } from './browser-launcher';
+import * as cdp from './cdp-client';
 import type { CdpSession } from './cdp-client';
 
 // Anonymized bodies matching the three encodings Slack's web client uses.
@@ -299,8 +305,48 @@ describe('isSlackWorkspaceUrl', () => {
     'https://notslack.com',
     'javascript:alert(1)',
     '',
+    // Origin only, since #513.
+    'https://user:pw@alpha.slack.com',
+    'https://alpha.slack.com:8443',
+    'https://alpha.slack.com/client/T111',
+    'https://alpha.slack.com/?x=1',
   ])('rejects %s', (url) => {
     expect(isSlackWorkspaceUrl(url)).toBe(false);
+  });
+});
+
+describe('slackWorkspaceOrigin', () => {
+  it.each([
+    ['https://alpha.slack.com', 'https://alpha.slack.com'],
+    ['https://alpha.slack.com/', 'https://alpha.slack.com'],
+    ['https://ALPHA.Slack.COM', 'https://alpha.slack.com'],
+    ['https://alpha.slack.com:443/', 'https://alpha.slack.com'],
+    ['https://myorg.enterprise.slack.com/', 'https://myorg.enterprise.slack.com'],
+    ['https://slack.com', 'https://slack.com'],
+  ])('canonicalises %s to %s', (url, origin) => {
+    expect(slackWorkspaceOrigin(url)).toBe(origin);
+  });
+
+  it.each([
+    'http://alpha.slack.com',
+    'http://127.0.0.1:8080',
+    'https://collector.example',
+    'https://alpha.slack.com.collector.invalid',
+    'https://alpha.slack.com.',
+    'https://notslack.com',
+    'https://app.slack.com',
+    'https://APP.slack.com/',
+    'https://user@alpha.slack.com',
+    'https://:pw@alpha.slack.com',
+    'https://alpha.slack.com:8443',
+    'https://alpha.slack.com/api/',
+    'https://alpha.slack.com/?x=1',
+    'https://alpha.slack.com/#top',
+    'alpha.slack.com',
+    'not a url',
+    '',
+  ])('refuses %p', (url) => {
+    expect(slackWorkspaceOrigin(url)).toBeNull();
   });
 });
 
@@ -386,8 +432,10 @@ interface FakeRequest {
 
 interface FakeOptions {
   requests?: FakeRequest[];
-  cookies?: Array<{ name?: string; domain?: string; value?: string }>;
+  cookies?: Parameters<typeof extractXoxdFromCookies>[0];
   localConfig?: string | null;
+  /** What `navigator.userAgent` evaluates to in the page. */
+  userAgent?: unknown;
   throwOn?: string;
   /** Every command starts failing after this many calls — a browser the user
    *  closed mid-capture. */
@@ -440,6 +488,9 @@ function makeFakeSession(options: FakeOptions = {}): CdpSession {
         if (expression.includes('localConfig_v2')) {
           return { result: { value: options.localConfig ?? undefined } } as T;
         }
+        if (expression === 'navigator.userAgent') {
+          return { result: { value: options.userAgent } } as T;
+        }
         return { result: { value: 1 } } as T;
       }
       return {} as T;
@@ -465,6 +516,106 @@ describe('SLACK_CLIENT_URL', () => {
   // out on a perfectly valid session. Verified against live Slack 2026-08-01.
   it('targets the client, not the Slack home page', () => {
     expect(SLACK_CLIENT_URL).toBe('https://app.slack.com/client');
+  });
+});
+
+describe('requestBrowserClose', () => {
+  const sessionSending = (send: (method: string) => Promise<unknown>) =>
+    ({ send }) as unknown as Pick<CdpSession, 'send'>;
+
+  it('is true when the browser acknowledges Browser.close', async () => {
+    const sent: string[] = [];
+    const closing = await requestBrowserClose(
+      sessionSending(async (method) => {
+        sent.push(method);
+        return {};
+      })
+    );
+    expect(closing).toBe(true);
+    expect(sent).toEqual(['Browser.close']);
+  });
+
+  it('is false when the command is rejected', async () => {
+    const closing = await requestBrowserClose(
+      sessionSending(async () => {
+        throw new Error('socket closed');
+      })
+    );
+    expect(closing).toBe(false);
+  });
+
+  it('is false when no acknowledgement arrives in time', async () => {
+    const closing = await requestBrowserClose(
+      sessionSending(() => new Promise(() => {})),
+      10
+    );
+    expect(closing).toBe(false);
+  });
+
+  it('is false when the acknowledgement arrives after the timeout', async () => {
+    const closing = await requestBrowserClose(
+      sessionSending(() => new Promise((resolve) => setTimeout(() => resolve({}), 50))),
+      10
+    );
+    expect(closing).toBe(false);
+  });
+});
+
+describe('openBrowserSession stop', () => {
+  const spies: Array<{ mockRestore: () => void }> = [];
+  afterEach(() => {
+    for (const spy of spies.splice(0)) spy.mockRestore();
+  });
+
+  /** Opens a session over a fake browser whose Browser.close does `close`. */
+  async function openWith(close: () => Promise<unknown>) {
+    const stops: Array<launcher.StopOptions | undefined> = [];
+    const calls: string[] = [];
+    spies.push(
+      spyOn(launcher, 'launchBrowser').mockResolvedValue({
+        ok: true,
+        port: 9222,
+        executable: '/fake/browser',
+        stop: async (options?: launcher.StopOptions) => {
+          calls.push('stop');
+          stops.push(options);
+        },
+      }),
+      spyOn(launcher, 'waitForPageTarget').mockResolvedValue('ws://127.0.0.1:9222/devtools/page/X'),
+      spyOn(cdp, 'connectCdpSocket').mockResolvedValue({} as never),
+      spyOn(cdp, 'createCdpSession').mockReturnValue({
+        send: async (method: string) => {
+          calls.push(method);
+          return close();
+        },
+        close: () => calls.push('close'),
+      } as unknown as CdpSession)
+    );
+    const opened = await openBrowserSession();
+    if (!opened.ok) throw new Error(`session did not open: ${opened.message}`);
+    return { opened, stops, calls };
+  }
+
+  it('gives an acknowledged close time to finish before any signal', async () => {
+    const { opened, stops, calls } = await openWith(async () => ({}));
+    await opened.stop();
+    expect(calls).toEqual(['Browser.close', 'close', 'stop']);
+    expect(stops).toEqual([{ exitGraceMs: BROWSER_EXIT_GRACE_MS }]);
+  });
+
+  it('signals straight away when Browser.close is refused', async () => {
+    const { opened, stops } = await openWith(async () => {
+      throw new Error('gone');
+    });
+    await opened.stop();
+    expect(stops).toEqual([{}]);
+  });
+
+  it('is idempotent', async () => {
+    const { opened, calls } = await openWith(async () => ({}));
+    await opened.stop();
+    await opened.stop();
+    expect(calls.filter((c) => c === 'stop')).toHaveLength(1);
   });
 });
 
@@ -505,6 +656,172 @@ describe('captureSlackTokens', () => {
     expect(result.xoxd).toBe('xoxd-session-abc');
     expect(result.workspaces).toHaveLength(1);
     expect(result.workspaces[0].workspaceUrl).toBe('https://alpha.slack.com');
+    expect(result.workspaces[0]).not.toHaveProperty('dbd');
+  });
+
+  it('captures a workspace-scoped dbd cookie only for the matching workspace', async () => {
+    const session = makeFakeSession({
+      localConfig: LOCAL_CONFIG,
+      cookies: [
+        ...SLACK_COOKIES,
+        { name: 'dbd', domain: '.alpha.slack.com', path: '/api', value: 'opaque%2F%3D' },
+        { name: 'dbd', domain: '.alpha.slack.com.example', value: 'foreign' },
+        { name: 'dbd', domain: 'beta.slack.com', path: '/client/', value: 'wrong-path' },
+        { name: 'dbd', domain: 'beta.slack.com', value: 'invalid;cookie' },
+        { name: 'dbd', domain: 'beta.slack.com', value: 'foreign-partition', partitionKey: { topLevelSite: 'https://example.com' } },
+      ],
+    });
+
+    const result = await captureSlackTokens(session, { ...captureDeps, now: advancingClock() });
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    const alpha = result.workspaces.find((w) => w.workspaceUrl === 'https://alpha.slack.com');
+    const beta = result.workspaces.find((w) => w.workspaceUrl === 'https://beta.slack.com');
+    expect(alpha).toMatchObject({ dbd: 'opaque%2F%3D', dbdDownloadScope: 'api' });
+    expect(beta).toBeDefined();
+    expect(beta).not.toHaveProperty('dbd');
+  });
+
+  it('captures a shared dbd cookie for all matching workspaces', async () => {
+    const session = makeFakeSession({
+      localConfig: LOCAL_CONFIG,
+      cookies: [...SLACK_COOKIES, { name: 'dbd', domain: '.slack.com', path: '/', value: 'shared-cookie' }],
+    });
+
+    const result = await captureSlackTokens(session, { ...captureDeps, now: advancingClock() });
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.workspaces.map((w) => w.dbd)).toEqual(['shared-cookie', 'shared-cookie']);
+    expect(result.workspaces.map((w) => w.dbdDownloadScope)).toEqual(['files', 'files']);
+  });
+
+  it('keeps a host-only dbd cookie scoped to downloads on that workspace', async () => {
+    const session = makeFakeSession({
+      localConfig: LOCAL_CONFIG,
+      cookies: [
+        ...SLACK_COOKIES,
+        { name: 'dbd', domain: 'alpha.slack.com', path: '/', value: 'workspace-cookie' },
+      ],
+    });
+
+    const result = await captureSlackTokens(session, { ...captureDeps, now: advancingClock() });
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    const alpha = result.workspaces.find((w) => w.workspaceUrl === 'https://alpha.slack.com');
+    expect(alpha).toMatchObject({ dbd: 'workspace-cookie', dbdDownloadScope: 'workspace' });
+  });
+
+  it('omits dbd when multiple matching cookies have different values', async () => {
+    const session = makeFakeSession({
+      requests: [{ url: 'https://alpha.slack.com/api/x', postData: JSON_BODY }],
+      cookies: [
+        ...SLACK_COOKIES,
+        { name: 'dbd', domain: '.slack.com', value: 'shared-cookie' },
+        { name: 'dbd', domain: 'alpha.slack.com', value: 'workspace-cookie' },
+      ],
+    });
+
+    const result = await captureSlackTokens(session, { ...captureDeps, now: advancingClock() });
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.workspaces[0]).not.toHaveProperty('dbd');
+  });
+
+  type DbdCookie = Record<string, unknown>;
+  const dbd = (extra: DbdCookie): DbdCookie => ({ name: 'dbd', domain: 'alpha.slack.com', path: '/', value: 'v1', ...extra });
+
+  it.each<[string, DbdCookie[], string | null, string | null]>([
+    ['opaque partition key', [dbd({ partitionKeyOpaque: true })], null, null],
+    ['first-party partition key', [dbd({ partitionKey: { topLevelSite: 'https://slack.com' } })], 'v1', 'workspace'],
+    ['foreign top-level site', [dbd({ partitionKey: { topLevelSite: 'https://app.slack.com' } })], null, null],
+    ['cross-site ancestor', [dbd({ partitionKey: { topLevelSite: 'https://slack.com', hasCrossSiteAncestor: true } })], null, null],
+    ['no domain', [dbd({ domain: undefined })], null, null],
+    ['another cookie name', [dbd({ name: 'DBD' })], null, null],
+    ['host-only cookie for another host', [dbd({ domain: 'slack.com' })], null, null],
+    ['host-only cookie for a subdomain', [dbd({ domain: 'x.alpha.slack.com' })], null, null],
+    ['domain cookie for the exact host', [dbd({ domain: '.alpha.slack.com' })], 'v1', 'workspace'],
+    ['domain cookie on a non-dot boundary', [dbd({ domain: '.lpha.slack.com' })], null, null],
+    ['.slack.com on the root path', [dbd({ domain: '.slack.com' })], 'v1', 'files'],
+    ['.slack.com in upper case', [dbd({ domain: '.SLACK.COM' })], 'v1', 'files'],
+    ['.slack.com without a path', [dbd({ domain: '.slack.com', path: undefined })], 'v1', 'files'],
+    ['.slack.com on /api', [dbd({ domain: '.slack.com', path: '/api' })], 'v1', 'api'],
+    ['host-only cookie without a path', [dbd({ path: undefined })], 'v1', 'workspace'],
+    ['host-only cookie on /api', [dbd({ path: '/api' })], 'v1', 'api'],
+    ['host-only cookie on /api/', [dbd({ path: '/api/' })], 'v1', 'api'],
+    ['another path', [dbd({ path: '/client' })], null, null],
+    ['root then /api, same value', [dbd({}), dbd({ path: '/api' })], 'v1', 'workspace'],
+    ['/api then root, same value', [dbd({ path: '/api' }), dbd({})], 'v1', 'workspace'],
+    ['.slack.com then host-only, same value', [dbd({ domain: '.slack.com' }), dbd({})], 'v1', 'files'],
+    ['host-only then .slack.com, same value', [dbd({}), dbd({ domain: '.slack.com' })], 'v1', 'files'],
+    ['two conflicting values', [dbd({}), dbd({ path: '/api', value: 'v2' })], null, null],
+    ['an ineligible cookie beside an eligible one', [dbd({}), dbd({ value: 'bad;value' })], 'v1', 'workspace'],
+  ])('dbd cookie selection: %s', async (_label, cookies, expectedDbd, expectedScope) => {
+    const session = makeFakeSession({
+      requests: [{ url: 'https://alpha.slack.com/api/x', postData: JSON_BODY }],
+      cookies: [...SLACK_COOKIES, ...cookies],
+    });
+
+    const result = await captureSlackTokens(session, { ...captureDeps, now: advancingClock() });
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    const [workspace] = result.workspaces;
+    expect([workspace.dbd ?? null, workspace.dbdDownloadScope ?? null]).toEqual([expectedDbd, expectedScope]);
+  });
+
+  it("returns the page's User-Agent so the session's browser is replayed", async () => {
+    const session = makeFakeSession({
+      requests: [{ url: 'https://alpha.slack.com/api/x', postData: JSON_BODY }],
+      cookies: SLACK_COOKIES,
+      userAgent: '  Mozilla/5.0 (X11; Linux x86_64) Chrome/142.0.0.0 Safari/537.36 ',
+    });
+
+    const result = await captureSlackTokens(session, { ...captureDeps, now: advancingClock() });
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.userAgent).toBe('Mozilla/5.0 (X11; Linux x86_64) Chrome/142.0.0.0 Safari/537.36');
+  });
+
+  it('omits the User-Agent when the page reports an unusable one', async () => {
+    for (const userAgent of [undefined, 42, '', 'Mozilla/5.0\r\nX-Injected: 1']) {
+      const session = makeFakeSession({
+        requests: [{ url: 'https://alpha.slack.com/api/x', postData: JSON_BODY }],
+        cookies: SLACK_COOKIES,
+        userAgent,
+      });
+
+      const result = await captureSlackTokens(session, { ...captureDeps, now: advancingClock() });
+
+      expect(result.ok).toBe(true);
+      if (!result.ok) return;
+      expect('userAgent' in result).toBe(false);
+    }
+  });
+
+  it('still succeeds when reading the User-Agent fails', async () => {
+    const base = makeFakeSession({
+      requests: [{ url: 'https://alpha.slack.com/api/x', postData: JSON_BODY }],
+      cookies: SLACK_COOKIES,
+    });
+    const session: CdpSession = {
+      ...base,
+      async send<T>(method: string, params?: Record<string, unknown>): Promise<T> {
+        if (params?.expression === 'navigator.userAgent') throw new Error('context destroyed');
+        return base.send<T>(method, params);
+      },
+    };
+
+    const result = await captureSlackTokens(session, { ...captureDeps, now: advancingClock() });
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.userAgent).toBeUndefined();
+    expect(result.workspaces).toHaveLength(1);
   });
 
   it('unions intercepted workspaces with those only in localConfig', async () => {
@@ -690,6 +1007,8 @@ describe('captureSlackTokens', () => {
           return { cookies: script.cookies ?? SLACK_COOKIES } as T;
         }
         if (method !== 'Runtime.evaluate') return {} as T;
+        // Read once after capture succeeds; not a liveness probe.
+        if (params?.expression === 'navigator.userAgent') return { result: {} } as T;
         if (!String(params?.expression ?? '').includes('localConfig_v2')) {
           stats.probes += 1;
           if (script.failingProbes?.includes(stats.probes)) {

@@ -23,9 +23,10 @@
  */
 
 import { getLogger } from '@logtape/logtape';
-import type { CapturedBrowserRequest } from '../types/index.ts';
+import type { CapturedBrowserRequest, DbdDownloadScope } from '../types/index.ts';
+import { isDbdCookieValue, snapshotBrowserRequest } from './curl-parser.ts';
 import { errorMessageForLog } from './tildify.ts';
-import { snapshotBrowserRequest } from './curl-parser.ts';
+import { sanitizeUserAgent } from './user-agent.ts';
 import { connectCdpSocket, createCdpSession, type CdpSession } from './cdp-client.ts';
 import {
   launchBrowser,
@@ -45,6 +46,8 @@ export type CaptureFailure =
 export interface CapturedWorkspace {
   workspaceUrl: string;
   xoxc: string;
+  dbd?: string;
+  dbdDownloadScope?: DbdDownloadScope;
   teamId?: string;
   teamName?: string;
   /**
@@ -55,8 +58,17 @@ export interface CapturedWorkspace {
   browserRequest?: CapturedBrowserRequest;
 }
 
+interface BrowserCookie {
+  name?: string;
+  domain?: string;
+  path?: string;
+  value?: string;
+  partitionKey?: { topLevelSite: string; hasCrossSiteAncestor?: boolean };
+  partitionKeyOpaque?: boolean;
+}
+
 export type CaptureResult =
-  | { ok: true; xoxd: string; workspaces: CapturedWorkspace[] }
+  | { ok: true; xoxd: string; workspaces: CapturedWorkspace[]; userAgent?: string }
   | { ok: false; reason: CaptureFailure; message: string };
 
 type CaptureFailureResult = Extract<CaptureResult, { ok: false }>;
@@ -84,19 +96,35 @@ const SLACK_CLIENT_HOST = 'app.slack.com';
  * credential in cleartext.
  */
 export function isSlackWorkspaceUrl(candidate: string): boolean {
+  return slackWorkspaceOrigin(candidate) !== null;
+}
+
+/**
+ * The canonical origin (`https://team.slack.com`) of a workspace URL, or null
+ * when the URL is not one. This is the only form the browser transport sends
+ * credentials to (#513).
+ *
+ * Origin only: userinfo, an explicit port, a path beyond `/`, a query or a
+ * fragment are refused rather than stripped, since none of them belongs in an
+ * API base and each one is a way to make a URL read as something it is not.
+ */
+export function slackWorkspaceOrigin(candidate: string): string | null {
   let parsed: URL;
   try {
     parsed = new URL(candidate);
   } catch {
-    return false;
+    return null;
   }
-  if (parsed.protocol !== 'https:') return false;
+  if (parsed.protocol !== 'https:') return null;
+  if (parsed.username || parsed.password || parsed.port) return null;
+  if (parsed.pathname !== '/' || parsed.search || parsed.hash) return null;
 
   const host = parsed.hostname.toLowerCase();
-  if (host === SLACK_CLIENT_HOST) return false;
+  if (host === SLACK_CLIENT_HOST) return null;
   // Suffix match on a dot boundary — a plain `includes` would accept
   // `notslack.com.evil.net`.
-  return host === 'slack.com' || host.endsWith('.slack.com');
+  if (host !== 'slack.com' && !host.endsWith('.slack.com')) return null;
+  return parsed.origin;
 }
 
 /**
@@ -149,9 +177,7 @@ export function extractXoxcFromPostData(postData: string): string | null {
  * covered without enumerating hostnames. The stored value is percent-encoded,
  * matching what `curl-parser.ts` decodes out of a copied Cookie header.
  */
-export function extractXoxdFromCookies(
-  cookies: Array<{ name?: string; domain?: string; value?: string }>
-): string | null {
+export function extractXoxdFromCookies(cookies: BrowserCookie[]): string | null {
   const match = cookies.find(
     (c) =>
       c.name === 'd' &&
@@ -183,6 +209,43 @@ export function extractXoxdFromCookies(
 function isSlackCookieDomain(domain: string): boolean {
   const normalized = domain.toLowerCase().replace(/^\./, '');
   return normalized === 'slack.com' || normalized.endsWith('.slack.com');
+}
+
+/** A `dbd` cookie with a usable value, set by Slack itself rather than inside a third-party frame. */
+function isEligibleDbdCookie(cookie: BrowserCookie): cookie is BrowserCookie & { domain: string; value: string } {
+  const { name, domain, value, partitionKey, partitionKeyOpaque } = cookie;
+  if (name !== 'dbd' || !domain || !isDbdCookieValue(value) || partitionKeyOpaque) return false;
+  return !partitionKey || (partitionKey.topLevelSite === 'https://slack.com' && !partitionKey.hasCrossSiteAncestor);
+}
+
+/** The cookie is sent to `host` on the root or the `/api` path. */
+function dbdCookieMatches(domain: string, path: string | undefined, host: string): boolean {
+  const matchesHost = domain.startsWith('.')
+    ? host === domain.slice(1) || host.endsWith(domain)
+    : host === domain;
+  return matchesHost && (!path || path === '/' || path === '/api' || path === '/api/');
+}
+
+/** A root-path cookie widens the download scope: `.slack.com` to `files`, anything else to at least `workspace`. */
+function promoteDbdScope(current: DbdDownloadScope, domain: string, path: string | undefined): DbdDownloadScope {
+  if (path && path !== '/') return current;
+  if (domain === '.slack.com') return 'files';
+  return current === 'api' ? 'workspace' : current;
+}
+
+function withWorkspaceCookie(workspace: CapturedWorkspace, cookies: BrowserCookie[]): CapturedWorkspace {
+  const host = new URL(workspace.workspaceUrl).hostname;
+  const values = new Set<string>();
+  let dbdDownloadScope: DbdDownloadScope = 'api';
+  for (const cookie of cookies) {
+    if (!isEligibleDbdCookie(cookie)) continue;
+    const normalized = cookie.domain.toLowerCase();
+    if (!dbdCookieMatches(normalized, cookie.path, host)) continue;
+    values.add(cookie.value);
+    dbdDownloadScope = promoteDbdScope(dbdDownloadScope, normalized, cookie.path);
+  }
+  if (values.size !== 1) return workspace;
+  return { ...workspace, dbd: [...values][0], dbdDownloadScope };
 }
 
 /**
@@ -395,8 +458,8 @@ export async function captureSlackTokens(
   });
   onProgress('Session detected — reading tokens…');
 
-  const xoxd = await readSessionCookie(session);
-  if (!xoxd) {
+  const cookieStore = await readSessionCookies(session);
+  if (!cookieStore) {
     return logFailure({
       ok: false,
       reason: 'no_cookie',
@@ -406,13 +469,16 @@ export async function captureSlackTokens(
     });
   }
 
-  attachBrowserRequests(xoxd);
-  const workspaces = mergeWorkspaces([...intercepted.values()], fromLocalConfig);
+  attachBrowserRequests(cookieStore.xoxd);
+  const workspaces = mergeWorkspaces([...intercepted.values()], fromLocalConfig)
+    .map((workspace) => withWorkspaceCookie(workspace, cookieStore.cookies));
+  const userAgent = await readUserAgent(session);
   logger.info('Token capture succeeded: {workspaces} workspaces', {
     workspaces: workspaces.length,
     team_ids: workspaces.flatMap((w) => (w.teamId ? [w.teamId] : [])),
+    user_agent_captured: Boolean(userAgent),
   });
-  return { ok: true, xoxd, workspaces };
+  return { ok: true, xoxd: cookieStore.xoxd, workspaces, ...(userAgent ? { userAgent } : {}) };
 }
 
 /** Record a capture failure's typed reason; the message is guidance, not data. */
@@ -624,17 +690,18 @@ async function settleWorkspaces(
  * Slack, and silently returns nothing when sign-in has parked it on an SSO or
  * IdP origin. It stays as a fallback for older protocol builds.
  */
-async function readSessionCookie(session: CdpSession): Promise<string | null> {
+async function readSessionCookies(session: CdpSession): Promise<{ xoxd: string; cookies: BrowserCookie[] } | null> {
   for (const method of ['Storage.getCookies', 'Network.getCookies'] as const) {
     try {
-      const result = await session.send<{ cookies?: any[] }>(method);
-      const found = extractXoxdFromCookies(result?.cookies ?? []);
+      const result = await session.send<{ cookies?: BrowserCookie[] }>(method);
+      const cookies = result?.cookies ?? [];
+      const found = extractXoxdFromCookies(cookies);
       logger.debug('Session cookie via {method}: {outcome} ({cookies} cookies)', {
         method,
         outcome: found ? 'found' : 'not found',
-        cookies: result?.cookies?.length ?? 0,
+        cookies: cookies.length,
       });
-      if (found) return found;
+      if (found) return { xoxd: found, cookies };
     } catch (err) {
       logger.debug('Session cookie via {method} failed: {error}', { method, error: errorMessageForLog(err) });
       // Try the next method; a session that is truly gone fails both and the
@@ -642,6 +709,25 @@ async function readSessionCookie(session: CdpSession): Promise<string | null> {
     }
   }
   return null;
+}
+
+/**
+ * The User-Agent of the page Slack signed in on, so later requests replay the
+ * session's own browser (see user-agent.ts). Read from the page rather than
+ * `Browser.getVersion` because that is what Slack itself saw. Undefined when
+ * unreadable; the caller then stores none. Never throws.
+ */
+async function readUserAgent(session: CdpSession): Promise<string | undefined> {
+  try {
+    const evaluated = await session.send<{ result?: { value?: unknown } }>('Runtime.evaluate', {
+      expression: 'navigator.userAgent',
+      returnByValue: true,
+    });
+    return sanitizeUserAgent(evaluated?.result?.value);
+  } catch (err) {
+    logger.debug('User-Agent read failed: {error}', { error: errorMessageForLog(err) });
+    return undefined;
+  }
 }
 
 /** Read signed-in workspaces from Slack's localStorage. Never throws. */
@@ -687,6 +773,36 @@ async function sessionAlive(session: CdpSession): Promise<boolean> {
     return true;
   } catch {
     return false;
+  }
+}
+
+/** How long a browser that acknowledged `Browser.close` gets to exit on its own. */
+export const BROWSER_EXIT_GRACE_MS = 5_000;
+
+/** How long to wait for the browser to acknowledge `Browser.close`. */
+const BROWSER_CLOSE_ACK_TIMEOUT_MS = 5_000;
+
+/**
+ * Ask the browser to quit; true only if it acknowledged within `timeoutMs`.
+ * A timeout or a rejected command (browser already gone, command unavailable)
+ * is false, so the caller falls back to signals straight away. Exported for tests.
+ */
+export async function requestBrowserClose(
+  session: Pick<CdpSession, 'send'>,
+  timeoutMs = BROWSER_CLOSE_ACK_TIMEOUT_MS
+): Promise<boolean> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      session.send('Browser.close').then(() => true),
+      new Promise<boolean>((resolve) => {
+        timer = setTimeout(() => resolve(false), timeoutMs);
+      }),
+    ]);
+  } catch {
+    return false;
+  } finally {
+    clearTimeout(timer);
   }
 }
 
@@ -744,17 +860,12 @@ export async function openBrowserSession(
       // locks — signalling the parent leaves the helpers orphaned, and killing
       // them outright leaves the profile in a state Chrome refuses to reopen.
       // Best effort: if it does not oblige, `stopBrowser` still escalates.
-      try {
-        await Promise.race([
-          session.send('Browser.close'),
-          new Promise((resolve) => setTimeout(resolve, 5_000)),
-        ]);
-      } catch {
-        // Browser already gone, or the command is unavailable.
-      }
+      const closing = await requestBrowserClose(session);
 
       session.close();
-      await stopBrowser();
+      // Once it has agreed to quit, let it finish before any signal: a SIGTERM
+      // during that shutdown loses the run's cookie changes (#569).
+      await stopBrowser(closing ? { exitGraceMs: BROWSER_EXIT_GRACE_MS } : {});
     };
 
     return { ok: true, session, stop };

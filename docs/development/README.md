@@ -44,12 +44,14 @@ human and AI contributors alike:
    report, feature request, improvement) and stating WHAT, WHY, and optionally
    HOW. Blank issues are disabled.
 2. **The issue must carry the `ready-for-pr` label** before a PR is opened.
+   A feature request must also meet the
+   [feature request criteria](../../CONTRIBUTING.md#feature-request-criteria).
 3. The PR must link that issue and follow the PR template, checklist included —
    a workflow enforces the link.
 4. Type-check, tests, and pre-commit hooks pass; commits are signed.
 
 Full text: [CONTRIBUTING.md](../../CONTRIBUTING.md), and the constitution at the
-top of [CLAUDE.md](../../CLAUDE.md).
+top of [AGENTS.md](../../AGENTS.md).
 
 Security issues go through [SECURITY.md](../../SECURITY.md), never a public
 issue.

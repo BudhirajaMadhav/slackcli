@@ -14,13 +14,96 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Profiles saved before, or with `auth login-browser`, are unchanged; log in again with `parse-curl --login` or `login-auto` to replay the browser
 - **`auth migrate-secrets --to file` no longer loses the credentials**: moving a profile from the macOS Keychain back to the file wrote its tokens onto a record the migration then replaced, and the cleanup deleted the Keychain copy, leaving the profile with no credentials anywhere. The tokens now land in `workspaces.json` before the Keychain copy is removed (#TBD)
 
+## [0.21.1] - 2026-12-19
+
+### Security
+- **Diagnostic log redaction and rotation pick up upstream LogTape fixes**: the bundled `@logtape/logtape`, `@logtape/file` and `@logtape/redaction` move from 2.3.6 to 2.3.14. This includes the fix for sensitive data inside `Error`, `Map` and `Set` values slipping past redaction ([GHSA-f9j8-mv7v-85gr](https://github.com/dahlia/logtape/security/advisories/GHSA-f9j8-mv7v-85gr)), and fixes for the rotating log file sink SlackCLI writes its diagnostic log with, which could stop writing after a failed rotation (#605)
+
+## [0.21.0] - 2026-12-12
+
 ### Added
+- **`messages send --broadcast --file` shows images in one broadcast thread reply**: repeat `--file` for PNG, JPEG, GIF or WebP images. SlackCLI polls the uploads together and retries the post once if Slack rejects the image blocks. A dry run shows planned image blocks with null file IDs. `--json` includes the message and thread timestamps, file IDs and the permalink when available. A failure after upload reports the known IDs of files that may remain in Slack (#548)
+
+### Fixed
+- **`conversations get` and `messages edit` work with a workspace-level browser login after an Enterprise Grid migration**: when Slack's `messages.list` answers `team_is_restricted`, the message is looked up with `conversations.history` instead, so top-level messages (and replies also sent to the channel) resolve again. Any other thread reply still fails, now as `permission_denied` with a hint to log in to the org and run `slackcli auth set-default <org-id>` or pass `--workspace <org-id>`, in text and `--json` mode (#597)
+- **`messages edit` keeps the images of a `--broadcast --file` reply**: the edit reads the message first and, when it has image blocks, sends the new text as sections followed by those images instead of text alone, which made Slack drop them. A message without images still gets a plain text update; if the message cannot be read, a warning is printed and only the text is sent. `--dry-run` shows the planned blocks (#591)
+
+## [0.20.0] - 2026-12-05
+
+### Added
+- **`files transcript` reads the full transcript of an audio or video clip**: `slackcli files transcript <file-id|url>` downloads the WebVTT file Slack keeps for a transcribed clip and prints its text, one cue per line, or the WebVTT file unchanged with `--format vtt`. `--json` prints `{ id, name, locale, status, cues: [{ start, end, text }], text }` and supports `--fields`. A clip Slack is still transcribing, could not transcribe or has no transcript for fails with `not_found`, and a file that is not a clip with `invalid_input`, instead of printing nothing. Works with both auth types (#526)
+- **`messages send --broadcast` also shows a thread reply in the channel**: the Slack "Also send to #channel" option, sent as `reply_broadcast` on `chat.postMessage` for both auth types. It needs `--thread-ts` or a message `--permalink` and fails with `invalid_input` otherwise; it cannot be combined with `--file`, whose upload flow has no broadcast option. `--dry-run` shows it in the payload (#512)
+- **`canvas comments` reads the comments on a canvas**: `slackcli canvas comments <canvas-id|url>` prints a canvas's comment threads, oldest first, each with its replies, and supports `--limit`, `--json` and `--fields`. Slack has no API for canvas comments, so it reads the hidden conversation that holds them, whose ID is the canvas ID with `F` swapped for `C`; this is undocumented Slack behaviour (#501)
+- **`messages send --no-unfurl`**: posts with `unfurl_links=false` and `unfurl_media=false`, so a link stays clickable but Slack renders no preview card. It applies to text and `--blocks` posts, is shown in `--dry-run` output, and cannot be combined with `--file` (#565)
+
+### Fixed
+- **`messages draft` keeps fenced code blocks as typed**: the draft converter read ```` ``` ```` as an empty `` ` `` pair plus one backtick that opened inline code running across lines to the next fence, so the draft showed stray backticks and broken inline code. A run of two or more backticks now stays literal, an inline `` `code` `` span never crosses a line break, and a fenced block with no formatting inside round-trips through `messages list-drafts` unchanged. Fences are still not turned into a code block in the composer, and lines inside them are still formatted like any other line (#583)
+- **A `.env` file in the working directory no longer changes SlackCLI's identity**: the compiled binary loaded `.env` from whatever directory it ran in, as Bun standalone executables do by default, so a project `.env` with `SLACK_BOT_TOKEN` or `SLACKCLI_WORKSPACE` silently switched every command to another workspace or bot. Binaries are now built with `--no-compile-autoload-dotenv`, and settings come from the process environment only; exported variables work as before. To use a `.env` on purpose, export its variables first (#577)
+- **An expired browser session reports `auth_failed` under `--json`**: a browser-auth request Slack refuses with HTTP 401 or 403 now ends with error code `auth_failed` instead of `unknown`, keeping the `login-auto` hint and `retryable: false`, so the scripting guide's example and the bundled agent skill renew the session with `slackcli auth login-auto --headless` on their own. A script that matched `unknown` for this case sees the new code. HTTP errors on an app token, and the `auth whoami` and `auth list --check` results, are unchanged (#574)
+- **`auth login-auto` keeps the Slack session in its browser profile**: after capturing tokens, SlackCLI asked the browser to quit and then sent it SIGTERM straight away. On Chrome 158 that signal discarded the cookies written during the run, so the next `login-auto` showed Slack's sign-in page again and a `--headless` refresh failed. A browser that accepts the quit request now gets up to 5 seconds to exit on its own before any signal is sent (#569)
+- **A rejected browser session points at `login-auto`, not the connection**: when Slack answers a browser-auth request with HTTP 401 or 403, usually because the saved session expired, `auth whoami` and every other command keep the status in the error and hint `slackcli auth login-auto` (or a fresh `auth parse-curl`) instead of "check the connection". Under `--json` the hint is the error object's `hint`; the `unreachable` status of `auth whoami` and `auth list --check` is unchanged (#568)
+- **Browser login preserves the optional `dbd` cookie**: `auth parse-curl` and `auth login-auto` save the cookie when available and send it with browser API requests and Slack-hosted downloads. `auth parse-curl` also reads URL-encoded token bodies. This fixes an observed HTTP 403 during session verification (#558)
+- **`conversations read`, `get` and `unread --messages` show legacy attachments**: a message whose content is all in `attachments` (`title`, `text`, `fallback`) with an empty `text`, the usual shape of bot notifications such as Grafana alerts, printed as a blank line. Each attachment now prints under the message: `pretext`, `title` with its link, `text`, fields and `footer`, or `fallback` when there is no title or text. `--json` is unchanged (#555)
+
+## [0.19.3] - 2026-11-21
+
+### Fixed
+- **`auth parse-curl` reads Firefox's "Copy as cURL"**: Firefox sends the request body with `--data-binary` and puts it on its own line after a `\` line continuation, so parsing failed with "Could not find xoxc token in request data". Both forms are now accepted, and a flag's value may follow it on a continuation line (#549)
+
+## [0.19.2] - 2026-11-14
+
+### Fixed
+- **Browser-auth workspaces send your browser's User-Agent**: every request made with browser tokens sent `SlackCLI/0.1.0` as its User-Agent, and file downloads sent Bun's. On workspaces with stricter session security, Slack can read that as a stolen session and sign the account out everywhere, desktop app included. `auth login-auto` and `auth parse-curl` now store the browser's User-Agent with the workspace and send it on every API call and file download. Workspaces saved earlier, and ones added with `login-browser`, keep the old value until you log in again (#535)
+- **`slackcli update` works when the temp directory is on another filesystem**: the download was staged under `os.tmpdir()` and moved into place with `rename()`, which fails with `EXDEV` when `/tmp` is a tmpfs or another volume. It is now staged in the binary's own folder. A failed install also puts the previous binary back instead of leaving only `slackcli.backup` behind (#440)
+- **`saved list` includes completed Later items**: on browser auth, `saved.list` was called without a filter, which Slack answers with uncompleted items only, so completed items were missing and `--state completed` matched nothing. SlackCLI now also reads the completed view, and sends the page size as `limit` (at most 50), which Slack honours, instead of `count`, which it ignored (#438)
+
+### Security
+- **Keychain writes no longer put the credential in a command line**: storing or refreshing a profile with `--secret-backend keychain`, or `auth migrate-secrets --to keychain`, ran `security add-generic-password -w <token>`, so the token was briefly visible to `ps` and to tools that record process command lines. The write now goes to `security -i` on stdin. Existing Keychain items keep working with no prompt or re-login. A credential that is not printable ASCII or is longer than about 4,000 bytes, or a profile name with a line break or NUL character, is refused rather than stored, since it could not be read back intact (#515)
+
+## [0.19.1] - 2026-11-07
+
+### Security
+- **Browser session tokens only go to an https slack.com workspace**: `auth login-browser --workspace-url` and every command on a browser profile now refuse a workspace URL that is not an `https://<team>.slack.com` origin before any request, so the `d` cookie and the `xoxc` token can no longer be sent to plain HTTP, a foreign host, or a look-alike such as `team.slack.com.example`. A redirect from the Slack API is refused instead of followed, since following it would replay the token and message text to the new host (#513)
+  - The URL must be the origin only: userinfo, a port other than 443, a path, a query or a fragment are refused. A trailing `/` is fine, and Enterprise Grid hosts (`*.enterprise.slack.com`) keep working
+  - A stored profile whose URL fails the check exits with `invalid_input` and asks for a fresh `auth login-auto` or `auth login-browser`; `auth list` and `auth remove` still work on it. `login-auto --workspace-url` follows the same rule
+- **`auth parse-curl` no longer prints token values**: without `--login` it printed a ready-to-run `login-browser` command with both full browser tokens, and with or without `--login` it printed the first 20 characters of each, so terminal recordings, CI logs and agents reading stdout could capture a working session. It now reports each token as found with its length, and the manual `login-browser` hint uses `<xoxd-token>` / `<xoxc-token>` placeholders (#514)
+- **Credential and download files stay owner-only on macOS and Linux**: `workspaces.json` kept its old mode when it already existed, so a copied or restored file could stay `0644` with plaintext tokens, and `files download` created files with the caller's umask (`0644` under the usual `022`). Every save now writes a `0600` temp file and renames it over `workspaces.json` (atomic, and a symlink there is replaced rather than followed), the config directory is tightened to `0700` when it is wider, and downloads are created `0600`. A config directory owned by another user, or a mode that cannot be set, is an error rather than a silent skip (#516)
+
+## [0.19.0] - 2026-11-01
+
+### Removed
+- **`conversations create` and `search files`**: both commands are removed. Use the Slack client to create channels and to search files. `search messages`, `search channels` and `search people` are unchanged (#495)
+
+## [0.18.1] - 2026-10-31
+
+### Fixed
+- **A link to a thread reply reads and replies in the whole thread, even without `?thread_ts=`**: `conversations read --permalink <reply link>` and `conversations read --thread-ts <reply ts>` returned only the reply. They now read the thread from the reply's parent, at the cost of one extra Slack call for a reply. `messages send`, `draft` and `schedule --permalink` with such a link now post under the parent, and `--dry-run` previews the parent's `thread_ts` (#482)
+  - A link that carries `?thread_ts=` still costs no extra call; one without it costs one `conversations.replies` lookup on a send. If that lookup fails, the send uses the link's own timestamp, as before
+- **`slackcli --version` prints the version on Windows**: the Windows release binary was built without a version, because the release workflow read the tag with bash syntax under PowerShell, so `-V` / `--version` printed an empty line and every release looked newer than the installed one. The release build now runs that step in bash on every platform, and fails if a binary's `--version` does not match the tag (#443)
+
+## [0.18.0] - 2026-10-28
+
+### Added
+- **`search files [query]`**: search files with Slack's `search.files`, with the same options as `search messages` (`--in`, `--from`, `--limit`, `--page`, `--sort`, `--sort-dir`, `--workspace`, `--json`, `--fields`). Each file prints on one line with its name, type, owner, date and permalink. `--json` prints `{ query, total, page, pages, files }`, and each file's `id` feeds `files info`, `files read` and `files download` (#468)
+- **`messages send --users`**: open (or resume) a multi-person DM (group DM / MPIM) and post one message everyone sees in a single shared thread. Takes user IDs, `@handle`s or emails (comma- or space-separated), the same form as `conversations members add <users...>`; 1–8 users, where more than one opens an MPIM and a single user is a 1:1 DM. Mutually exclusive with `--recipient-id` and `--permalink`; `--thread-ts`, `--file`, `--blocks` and `--json` all work with it. A `--dry-run` previews a `group_dm` target carrying the user set without opening the conversation (#457)
+- **`conversations create <name>`**: create a public channel, or a private one with `--private`, as the authenticated user. It has no confirmation prompt; `--dry-run` previews the create without making it, and `--json` gives `{ channel_id, name, is_private }`. A taken or invalid name (`name_taken`, `invalid_name_*`) fails as `invalid_input` (#467)
+
+### Fixed
+- **`messages list-drafts` no longer fails when one draft has no recipient**: a draft started in Slack's "New message" composer before a channel or person was picked has no channel destination, and it made the whole listing fail with `Slack returned draft … without a channel destination`. Such drafts are now skipped, like deleted and sent ones, and the other drafts are listed. Slack still counts a skipped draft toward `--limit`, so the list can be shorter than the limit (#461)
+
+## [0.17.0] - 2026-10-24
+
+### Added
+- **Token from the environment**: with `SLACKCLI_TOKEN` or `SLACK_BOT_TOKEN` set to a standard app token, every command uses it with no `auth login` and nothing written to `~/.config/slackcli` or the secret store, for sandboxes and CI jobs. Precedence: `--workspace` > `SLACKCLI_WORKSPACE` > token variable > stored default; `SLACKCLI_TOKEN` wins over `SLACK_BOT_TOKEN`. The workspace, user and token type come from one `auth.test` call, so a placeholder without an `xox` prefix works. `auth whoami` reports `source: "env_token"` with the variable name as `profile`, a refused token fails `auth_failed` naming the variable (never the value), and `slackcli --help` lists both variables (#453)
 - **`canvas sections`**: look up the section IDs of a canvas by section type (`--type h2`, `any_header`, `list`, `table`, …), by text (`--contains`), or both, through Slack's `canvases.sections.lookup`, so a script can target a section without guessing its ID. Takes a canvas ID or URL, `--json` (`{ canvas_id, section_count, sections: [{ id }] }`), `--fields` and `--workspace`; without `--json` it prints one ID per line. Standard app tokens only (`canvases:read`): Slack refuses the canvases API to browser sessions, so a browser profile fails with `unsupported_auth_type` before any call (#431)
 - **`canvas create` and `canvas edit`**: create a canvas from Markdown (`--title`, `--markdown-file <path|->`, optionally tabbed in a channel with `--channel`), and apply one change to a canvas (`--operation insert_at_start|insert_at_end|insert_before|insert_after|replace|delete|rename`, with `--section` from `canvas sections`, `--markdown-file` or `--title`), so a status page or checklist can be kept current from a script. Each operation's required options are checked before any Slack call; Markdown is read from a file or standard input and refused past Slack's 1,048,576-character limit. Both take `--json`, `--dry-run` and `--workspace`; `replace` and `delete` ask for confirmation (`--yes`), the inserts, `rename` and `create` do not. Standard app tokens only (`canvases:write`), refused on browser sessions before any call (#431)
 - **Change the Later list**: `saved add` adds a message as a to-do (due now, or at `--due`), `saved update` moves an item between Saved and To-dos (`--state saved|to_do`) or changes its due date (`--due <time>`, `--no-due`), `saved complete` and `saved reopen` mark it completed or back to To-dos, and `saved remove` takes it off the list, so the Later list can be worked from a script (#436)
   - Browser session tokens (`xoxd`/`xoxc`) only, through the `saved.add` / `saved.update` / `saved.delete` endpoints the web client uses, always for one item (`item_id` + `ts`); app tokens fail with `unsupported_auth_type`. The bulk Later methods, some of which act on the whole list, are never called
   - The message is named like `messages delete`: `--channel-id` (ID, link or channel name) + `--timestamp`, or `--permalink`. `--due` takes the `messages schedule --at` formats, without the future check or the 120-day limit
   - `remove` asks for confirmation (`--yes`); all five take `--json`, `--dry-run` and `--workspace`
+
+### Fixed
+- **Messages with a Slack table no longer lose it**: Slack sends a table as a `table` block in `blocks` or `attachments[].blocks`, not in the message text, so `conversations read`, `conversations get`, thread replies and `conversations unread --messages` printed only the text above it. The table now prints as aligned rows under the message text, and `conversations get --json` includes `attachments` the way `conversations read --json` already did (#446)
 
 ## [0.16.0] - 2026-10-17
 

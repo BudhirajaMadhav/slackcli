@@ -34,11 +34,21 @@ slackcli messages send --recipient-id=C1234567890 --message="Hello team!"
 # To a person — the DM is opened for you
 slackcli messages send --recipient-id=U9876543210 --message="Hey there!"
 
+# To several people together — a multi-person DM (group DM / MPIM)
+slackcli messages send --users=U1111111111,U2222222222,U3333333333 --message="Shared heads-up"
+
 # As a thread reply
 slackcli messages send --recipient-id=C1234567890 --thread-ts=1234567890.123456 --message="Great idea!"
 
 # Reply in the thread a link points at
 slackcli messages send --permalink="https://myteam.slack.com/archives/C1234567890/p1234567890123456" --message="Great idea!"
+
+# A thread reply that also shows in the channel ("Also send to #channel")
+slackcli messages send --recipient-id=C1234567890 --thread-ts=1234567890.123456 --message="Fixed in v2" --broadcast
+
+# Broadcast one thread reply with its charts
+slackcli messages send --recipient-id=C1234567890 --thread-ts=1234567890.123456 \
+  --message="Results" --broadcast --file=./chart.png --file=./trend.webp --json
 
 # With a file attached
 slackcli messages send --recipient-id=C1234567890 --message="Here is the file" --file=./report.pdf
@@ -56,12 +66,15 @@ printf '%s' "$REPORT" | slackcli messages send --recipient-id=C1234567890 --mess
 | Option | Purpose |
 |---|---|
 | `--recipient-id <id>` | Channel ID, user ID, Slack URL, `"#channel"`, `@handle` or email ([names](links-and-timestamps.md#channel-names-and-user-handles)) |
+| `--users <list>` | User IDs, `@handle`s or emails (comma- or space-separated) for a multi-person DM (group DM / MPIM). Cannot be combined with `--recipient-id` or `--permalink` |
 | `--message <text>` | Message text. **Required** unless `--message-file` is given |
 | `--message-file <path>` | Read the message text from a UTF-8 file, or from standard input with `-`; cannot be combined with `--message` |
 | `--thread-ts <ts>` | Post as a reply in this thread |
-| `--permalink <url>` | Replaces `--recipient-id` and `--thread-ts` |
+| `--permalink <url>` | Replaces `--recipient-id` and `--thread-ts`; a reply link posts in its parent's thread ([details](links-and-timestamps.md#--permalink)) |
 | `--file <path>` | Attach a file; the message text becomes the comment. Repeatable — pass `--file` once per attachment to share several files in one message (all-or-nothing) |
 | `--blocks <json\|@file>` | Block Kit JSON array; cannot be combined with `--file` |
+| `--broadcast` | Also show the thread reply in the channel (Slack's "Also send to #channel"). Needs `--thread-ts` or a message `--permalink`. With `--file`, accepts PNG, JPEG, GIF and WebP |
+| `--no-unfurl` | Post with `unfurl_links=false` and `unfurl_media=false`: links stay clickable but render no preview card. Applies to text and `--blocks` posts; cannot be combined with `--file`. Shown in `--dry-run` output when set |
 | `--json` | Print the delivered message as JSON instead of the human line |
 
 A `--recipient-id` starting with `U` opens a DM first. File uploads need upload
@@ -72,8 +85,59 @@ files to one message, and the upload is all-or-nothing: every path is validated
 before the first file is sent, and if any file fails the error names it and no
 message is posted.
 
+`--broadcast` sets Slack's `reply_broadcast` on `chat.postMessage`, so the reply
+appears both in its thread and in the channel. It works with both auth types and
+with `--users` plus `--thread-ts`. Without a thread it fails with
+`invalid_input` before anything is sent, including when `--permalink` links
+to a channel. A `--dry-run` shows `reply_broadcast: true` in its payload.
+
+With `--broadcast --file`, SlackCLI uploads each image without sharing it
+and uses a shared backoff schedule to poll `files.info` for the pending images.
+It then posts one reply with the text and an image block for each upload. If
+Slack rejects the post with `invalid_blocks` or `invalid_slack_file`, SlackCLI
+waits two seconds and tries the post once more. Image blocks appear inline with
+the text. File cards and download buttons are available through regular
+`--file` sends.
+
+An unsupported file extension fails with `invalid_input` before any uploads.
+After upload, SlackCLI keeps polling while `files.info` reports no MIME type or
+`application/octet-stream`. A definite non-image MIME type stops the send with
+`invalid_input`. Readiness timeouts and incomplete or duplicate upload IDs
+return `network`. On any failure after upload, including a MIME type refusal,
+the files may remain in Slack. The error prints their known IDs, or returns
+them in `error.file_ids` under `--json`. Check the destination and your Slack
+files before retrying. App tokens need `files:write`, `files:read` and `chat:write`,
+plus the conversation type's `*:history` scope if you later want `messages edit`
+to keep the images.
+
+Text is split at blank lines outside code fences. Keep each paragraph or
+fence within 3,000 characters and the combined number of text sections and
+images within 50. A dry run shows the paths and planned text and image blocks.
+Each image has `slack_file.id: null` until it is uploaded.
+
 On success the message timestamp is printed — capture it if you want to edit or
 react to the message later, or use `--json` to get it as structured data.
+
+### Multi-person direct messages (`--users`)
+
+`--users` opens — or resumes — a **multi-person DM** (Slack's "group DM", or
+MPIM) and posts one message that everyone named sees in a single shared private
+thread. It takes user IDs, `@handle`s or emails, comma- or space-separated (the
+same form as the `<users...>` arguments on `conversations members add`):
+
+```bash
+slackcli messages send --users="U1111111111,U2222222222" --message="Shared heads-up"
+slackcli messages send --users="@alice bob@example.com U3333333333" --message="Hi all"
+```
+
+- Provide **1 to 8 users**. More than one opens a group DM; a single user is an
+  ordinary 1:1 DM. You are added to the conversation automatically — do not list
+  yourself.
+- `--users` is mutually exclusive with `--recipient-id` and `--permalink`.
+  `--thread-ts`, `--file`, `--blocks` and `--json` all work with it.
+- Opening the conversation is idempotent: the same set of people always resolves
+  to the same group DM, so repeated sends land in one thread rather than
+  creating new ones.
 
 ### Message text from a file (`--message-file`)
 
@@ -146,10 +210,12 @@ is delivered. If that lookup fails — a token without the scope, say — the ke
 is **omitted** rather than emitted as `null`; the send itself still succeeded.
 Test for the key rather than assuming it.
 
-With `--file`, the upload flow returns the attached files rather than a message
-timestamp, so that branch emits `channel_id`, `file_id`, and `file_ids` only.
+With `--file` alone, the upload flow emits `channel_id`, `file_id`, and `file_ids`.
 `file_ids` lists every uploaded file; `file_id` is the first of them, so a
 single-file caller reads it unchanged.
+
+With `--broadcast --file`, the reply returns `channel_id`, `ts`, `thread_ts`
+and `file_ids`, plus `permalink` when its lookup succeeds.
 
 A failure with `--json` writes nothing to stdout and exits `1`; the last line of
 stderr is a JSON error object with a stable `code`. See
@@ -222,6 +288,17 @@ Only messages posted by the authenticated user or app can be edited; ephemeral
 messages cannot. Links survive an edit — SlackCLI sends `parse=none` explicitly,
 because `chat.update` would otherwise default to `client` and escape
 `<url|label>` markup.
+
+An edit keeps the images of a reply sent with `messages send --broadcast
+--file`. SlackCLI reads the message first; when it has image blocks, the new
+text is sent as mrkdwn sections (split like the image broadcast) followed by
+those image blocks. A message without images gets a plain text update. If the
+message cannot be read, SlackCLI prints a warning and sends only the text. On
+an app token the read goes through `conversations.history`, so it needs the
+conversation type's `*:history` scope (`channels:history`, `groups:history`,
+`im:history` or `mpim:history`) in addition to `chat:write`, and it cannot
+find a thread reply by its timestamp alone. `--dry-run` shows the planned
+blocks.
 
 `--json` prints the edited message's identity instead of the human line. There
 is no permalink lookup here: the caller already had the message's location in
@@ -383,8 +460,13 @@ The text is converted from Slack mrkdwn into `rich_text` blocks so the draft
 opens in the composer already formatted. User, user group, channel and
 broadcast tokens (`<@U…>`, `<!subteam^S…>`, `<#C…>`, `<!here>`) and links
 (`<https://…|label>`) become real mentions and links; any other `<…>` text stays
-literal. `--message-file` works here exactly as
-it does on `messages send`, including `-` for standard input.
+literal. Fenced code blocks (```` ``` ````) do not become a code block: the
+fence backticks, and any other run of two or more backticks, stay literal text.
+Lines between the fences are still converted like any other line (bold, italic,
+strike, single-line `` `code` ``, mentions and links), and a `` `code` `` span
+never runs across a line break.
+`--message-file` works here exactly as it does on `messages send`, including
+`-` for standard input.
 
 `--json` prints the draft's identity. A draft is unsent, so it has no message
 timestamp and no permalink — the draft id is what a follow-up has to work with.
@@ -407,9 +489,13 @@ slackcli messages list-drafts
 slackcli messages list-drafts --limit=25 --json
 ```
 
-Lists the authenticated user's active drafts. The default `--limit` is `100`;
-it must be a positive integer. Human output shows each draft's destination,
-age, message preview, draft id, and any thread, file, or scheduled-send metadata.
+Lists the authenticated user's active drafts. A draft with no recipient yet (one
+started in Slack's "New message" composer before a channel or person was picked)
+is not listed: it has no destination to show, and `send-draft` cannot post it.
+Slack still counts such a draft toward the `--limit` it is asked for, so the
+list can be shorter than `--limit`. The default `--limit` is `100`; it must be a
+positive integer. Human output shows each draft's destination, age, message
+preview, draft id, and any thread, file, or scheduled-send metadata.
 
 **Browser auth only.** Slack apps cannot list drafts because Slack exposes no
 public API for it. This command uses the undocumented web-client `drafts.list`
@@ -435,8 +521,8 @@ trims each draft further, e.g. `--fields draft_id,text`):
 }
 ```
 
-`thread_ts` and `date_scheduled` are included only when present. Deleted and
-already-sent entries are excluded, and an empty result is successful with
+`thread_ts` and `date_scheduled` are included only when present. Deleted,
+already-sent and recipient-less entries are excluded, and an empty result is successful with
 `{"draft_count":0,"drafts":[]}`.
 
 ## `messages schedule`

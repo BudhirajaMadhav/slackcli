@@ -1,5 +1,5 @@
 <!--
-Per the repository constitution (CLAUDE.md), every PR must be linked to an open,
+Per the repository constitution (AGENTS.md), every PR must be linked to an open,
 triaged issue carrying the `ready-for-pr` label. PRs that skip this are likely
 to be rejected, even if the code is good.
 -->
@@ -15,7 +15,7 @@ Fixes #
 
 ## Checklist
 
-- [ ] The linked issue is open and carries the `ready-for-pr` label (constitution §1–2)
+- [ ] The linked issue is open and carries the `ready-for-pr` label; a feature must also meet the feature request criteria in CONTRIBUTING.md (constitution §1–2)
 - [ ] Change is focused on the linked issue — no unrelated edits
 - [ ] Tests added/updated, including edge cases (constitution §4)
 - [ ] `bun run type-check` and `bun test` pass locally

@@ -54,9 +54,9 @@ important thing to understand about this codebase.
 
 | | Standard | Browser |
 |---|---|---|
-| Tokens | `xoxb-*` / `xoxp-*` | `xoxd-*` cookie + `xoxc-*` token |
+| Credentials | `xoxb-*` / `xoxp-*` | `d` cookie with an `xoxd-*` value, `xoxc-*` token, and optional `dbd` cookie |
 | Transport | `@slack/web-api` `WebClient` | raw `fetch` to `<workspace_url>/api/<method>` |
-| Auth carried by | SDK bearer token | `Cookie: d=<urlencoded xoxd>` + `token` form field; with a captured browser request, that browser's headers and full `Cookie` header instead (below) |
+| Auth carried by | SDK bearer token | `Cookie` header with `d` and optional `dbd`, plus the `token` form field; with a captured browser request, that browser's headers and full `Cookie` header instead (below) |
 | Discriminated by | `config.auth_type === 'standard'` | `config.auth_type === 'browser'` |
 
 `SlackClient.request()` in `src/lib/slack-client.ts` is the fork:
@@ -69,6 +69,14 @@ async request(method: string, params = {}) {
   // browser: retry loop around rateLimiter.run(() => this.attempt(...)) → browserRequest()
 }
 ```
+
+**Where browser credentials may go.** The constructor resolves a browser
+config's `workspace_url` through `slackWorkspaceOrigin()` (`browser-auth.ts`):
+an `https` `slack.com` workspace origin with no userinfo, port, path, query or
+fragment, else an `InvalidInputError`. `browserRequest()` only ever builds URLs
+from that canonical origin and calls `fetch` with `redirect: 'manual'`, refusing
+any 3xx, so neither a bad profile nor a redirect can carry the cookie or token
+elsewhere (#513). Do not add a browser `fetch` that skips either.
 
 Everything above it — every `listConversations`, `postMessage`, `searchMessages`
 — is auth-agnostic and goes through `request()`.
@@ -171,7 +179,7 @@ endpoints. Each divergence is one method, and each is a deliberate trade:
 | `listDrafts` | `drafts.list` | throws — no public API exists |
 | `addEmoji`, `addEmojiAlias`, `removeEmoji` | `emoji.add` (multipart for an image), `emoji.remove` | throws — only the Enterprise Grid `admin.emoji.*` API exists |
 | `scheduleMessage`, `listScheduledMessages`, `deleteScheduledMessage` | throws — Slack answers `not_allowed_token_type` (`requireStandardAuth()`) | `chat.scheduleMessage`, `chat.scheduledMessages.list`, `chat.deleteScheduledMessage` |
-| `listSavedItems` | `saved.list` | `stars.list` |
+| `listSavedItems` | `saved.list` (page size as `limit`, max 50; no `filter` = uncompleted items, `filter=completed` = completed ones) | `stars.list` |
 | `addSavedItem`, `updateSavedItem`, `deleteSavedItem` | `saved.add`, `saved.update`, `saved.delete` (one item: `item_type=message`, `item_id`, `ts`) | throws — `stars.*` is a different list |
 | `searchModules` | `search.modules` | list + client-side filter (capped at 1000) |
 | `getUnreadCounts` | `client.counts` (channels, DMs and the `threads` summary) | `conversations.list` unread fields — no thread equivalent |
@@ -185,7 +193,13 @@ the command's `--help` text and in the [user guide](../user-guide/README.md).
 ## Workspace storage
 
 `src/lib/workspaces.ts` owns `~/.config/slackcli/workspaces.json` (file `0600`
-inside a `0700` directory).
+inside a `0700` directory). The modes hold for existing objects too, not just new
+ones: `ensurePrivateDir()` refuses a config directory that is not a directory or
+not the current user's and tightens a wider one to `0700`, and
+`writePrivateFile()` saves through a `0600` temp file renamed over the target, so
+every save is atomic, resets the file's mode and replaces a symlink rather than
+following it. Both skip the POSIX steps on Windows. Both take a path, so tests
+run them against temp directories, never the real config.
 
 The map key is a **profile key**. Resolution and key derivation are pure
 functions with no I/O — `resolveWorkspace()` and `deriveStorageKey()` — which is
@@ -215,10 +229,14 @@ metadata (`metadataOf()`) plus secrets (`storeCredentials()` /
   names — so an all-file `workspaces.json` is byte-for-byte unchanged. It
   mutates the loaded document; `saveWorkspaces()` still does the one write.
 - `MacOSKeychainSecretStore` (macOS only) shells out to the `security` CLI
-  (service `slackcli`, account `<profile key>:<token|xoxc|xoxd|cookie>`) rather than
-  an FFI binding — the `cdp-client.ts` trade-off again. Its `SecurityCliRunner`
-  is injectable, the same seam `cdp-client.test.ts` uses for an untestable
-  transport, so it is fully unit-tested without a real Mac or keychain.
+  (service `slackcli`, account `<profile key>:<token|xoxc|xoxd|dbd|cookie>`) rather than
+  an FFI binding — the `cdp-client.ts` trade-off again. A write never puts the
+  secret in argv: it runs `security -i` and sends the quoted
+  `add-generic-password` line on stdin (#515). Its `SecurityCliRunner` is
+  injectable, the same seam `cdp-client.test.ts` uses for an untestable
+  transport, so it is fully unit-tested without a real Mac or keychain;
+  `secret-store.keychain.test.ts` adds real round trips that run only on macOS
+  with `SLACKCLI_KEYCHAIN_TESTS=1` (the `keychain-tests` job in `test.yml`).
 - `get` returns `null` only when a secret does not exist. A backend that is
   unavailable or refuses access throws `SecretStoreError` (`reason`
   `unavailable` / `access_denied`); a record whose secret is missing surfaces as
@@ -298,6 +316,15 @@ is valid.
   passing `options.workspace`; they never read the variable themselves. The
   `auth` management commands (`list`, `set-default`, `remove`, logins) do not go
   through this seam and so ignore the variable.
+- When neither the flag nor `SLACKCLI_WORKSPACE` is set, `effectiveSelection(flag,
+  env)` — also pure — checks the token variables (`TOKEN_ENV_VARS`:
+  `SLACKCLI_TOKEN`, then `SLACK_BOT_TOKEN`; blank counts as unset) ahead of the
+  stored default. A token found there goes to `workspaceFromEnvToken()`, which
+  builds an in-memory `StandardAuthConfig` from one `auth.test` call (`token_type`
+  from `bot_id`, never the prefix, since a sandbox placeholder has none) and
+  never touches `workspaces.ts` or the secret store. A refused token becomes a
+  `CliError('auth_failed')` that names the variable. `checkIdentity()` reuses the
+  same call, reporting `source: 'env_token'` with the variable name as `profile`.
 
 Per-workspace failures in `authenticateAuto()` are collected rather than thrown:
 when several workspaces are captured at once, one stale token must not discard
@@ -327,19 +354,41 @@ Three modules, in order:
    all. The transport edge (`connectCdpSocket`) is kept a few lines long;
    everything decidable lives in `createCdpSession`, behind a `CdpSocket` seam so
    it unit-tests without a browser.
-3. **`browser-auth.ts`** — captures the pair. The `xoxc-*` token comes from
-   intercepted API requests (which proves it is live); the `xoxd-*` value comes
-   from the browser's cookie store, because the `d` cookie is `HttpOnly` and page
-   JavaScript cannot read it. The intercepted request itself is kept too
-   (`browserRequestFrom()`): its page-level headers from
-   `Network.requestWillBeSent`, overlaid with the headers Chrome put on the wire
-   from `Network.requestWillBeSentExtraInfo` (the only event carrying `Cookie`
-   and `sec-fetch-*`; the two are matched by request id, in either order), and
-   only when that `Cookie` header holds the same `d` session as the store. It also reads `localConfig_v2` from localStorage to
+3. **`browser-auth.ts`** — captures the browser credentials. It reads the
+   `xoxc-*` token from intercepted API requests. It reads the `d` cookie and
+   optional `dbd` cookie from the browser's cookie store. It associates `dbd`
+   with workspaces whose API requests match the cookie's scope. The intercepted
+   request itself is kept too (`browserRequestFrom()`): its page-level headers
+   from `Network.requestWillBeSent`, overlaid with the headers Chrome put on the
+   wire from `Network.requestWillBeSentExtraInfo` (the only event carrying
+   `Cookie` and `sec-fetch-*`; the two are matched by request id, in either
+   order), and only when that `Cookie` header holds the same `d` session as the
+   store. It also reads `localConfig_v2` from localStorage to
    enumerate workspaces the user is signed into but has not opened — that union
    is why one sign-in enrols every workspace. localStorage is Slack client
    internals and may change shape without notice, so a failure to read it
-   degrades to whatever interception found rather than failing the run.
+   degrades to whatever interception found rather than failing the run. Last,
+   it reads the page's `navigator.userAgent`; see below.
+
+**Shutdown order keeps the session on disk.** The profile persists so that later
+runs need no sign-in, which only works if the cookies Chrome wrote during the
+run reach `Default/Cookies`. `openBrowserSession().stop` first asks the browser
+to quit with `Browser.close`; when that is acknowledged, `stopBrowserProcess()`
+gives it `BROWSER_EXIT_GRACE_MS` to exit on its own before sending any signal.
+A SIGTERM during that shutdown discards the run's cookie changes on Chrome 158
+(#569). Only a browser that refuses or ignores the request is escalated to
+SIGTERM, then SIGKILL, and the profile's leftover helpers are swept last.
+
+**The session's User-Agent is part of the session.** Calling Slack with browser
+tokens under a different User-Agent looks like the session replayed from a
+second client, and stricter workspaces sign the account out everywhere (#105).
+So `login-auto` (`navigator.userAgent`) and `parse-curl` (the copied
+`User-Agent` header) hand it to `authenticateBrowser()`, which stores it as the
+non-secret `user_agent` field, and `browserUserAgent()` in `user-agent.ts`
+replays it on API calls and file downloads. `sanitizeUserAgent()` accepts
+printable ASCII only, because the value comes from pasted input or a web page
+and ends up in a header; anything else is dropped and the historical default
+is sent.
 
 Security invariants worth preserving if you work here: only `https://` URLs on a
 `slack.com` host are ever paired with the session cookie, and that check is
@@ -354,7 +403,7 @@ Each is dependency-free and pure, so each is directly testable:
 
 | Module | Job |
 |---|---|
-| `curl-parser.ts` | Pull `xoxd`/`xoxc`, the full `Cookie` header and the browser request snapshot out of a DevTools cURL command. Splits the command with a one-pass bash tokenizer (`shellWords()`: `'…'`, `$'…'` ANSI-C escapes, `"…"`, continuations), then reads `--url` or the positional URL, `-b` / `--cookie` / `-H 'Cookie:'` and `--data` / `--data-raw`. The most thoroughly tested file in the repo — use it as the model for new tests. |
+| `curl-parser.ts` | Pull `xoxd`/`xoxc`, the optional `dbd` cookie, the browser's `User-Agent`, the full `Cookie` header and the browser request snapshot out of a DevTools cURL command. Splits the command with a one-pass bash tokenizer (`shellWords()`: `'…'`, `$'…'` ANSI-C escapes, `"…"`, continuations), then reads `--url` or the positional URL, `-b` / `--cookie` / `-H 'Cookie:'` and `--data` / `--data-raw` / `--data-binary` (Firefox) bodies, multipart, JSON or URL-encoded. The most thoroughly tested file in the repo — use it as the model for new tests. |
 | `slack-url-parser.ts` | Normalise Slack URLs, permalinks, and timestamps into IDs. Also produces the workspace-mismatch warning. |
 | `mrkdwn.ts` | Slack mrkdwn → `rich_text` blocks, for drafts. |
 | `canvas-parser.ts` | Slack canvas (Quip-based) HTML → Markdown, zero dependencies. |
@@ -404,7 +453,9 @@ the error's type (`SlackAuthError`, the `CliError` family in `cli-errors.ts`,
 `SlackUrlParseError`, `SlackTransportError`) or from Slack's own code
 (`slackData.error`, attached by both transports) through `SLACK_CODE_MAP`, never
 from message text, and redacts credentials from `message` and `hint` with the
-log patterns. An error no command caught reaches `handleFatalError()`
+log patterns. A `SlackTransportError` is classified by its status, except one
+marked `sessionRejected` (a browser-auth HTTP 401/403, set only by the browser
+transport), which is `auth_failed` so scripts renew the session (#574). An error no command caught reaches `handleFatalError()`
 (`process-errors.ts`), which writes the same object when the `preAction` hook
 recorded `--json` (`setJsonErrorMode()`). The update notice is skipped once the
 exit code is non-zero, so the error object stays the last line of stderr.

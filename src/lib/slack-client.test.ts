@@ -418,7 +418,7 @@ describe('SlackClient.fetchFile', () => {
     expect(fetched).toBe(false);
   });
 
-  it('does not forward browser credentials to a redirected download host', async () => {
+  it('sends both session cookies to Slack and neither to a redirected external download host', async () => {
     const requests: Array<{ url: string; headers: Headers }> = [];
     globalThis.fetch = (async (input, init) => {
       requests.push({ url: String(input), headers: new Headers(init?.headers) });
@@ -431,12 +431,19 @@ describe('SlackClient.fetchFile', () => {
       return new Response('report', { status: 200 });
     }) as typeof fetch;
 
-    const client = new TestSlackClient();
-    const response = await client.fetchFile('https://files.slack.com/files-pri/T123-F123/report.txt');
+    const client = new SlackClient({
+      workspace_id: 'T123',
+      workspace_name: 'Test Workspace',
+      auth_type: 'browser',
+      xoxd_token: 'xoxd-test',
+      xoxc_token: 'xoxc-test',
+      dbd_cookie: 'opaque%2F%3D',
+      workspace_url: 'https://example.slack.com',
+    });
 
-    expect(await response.text()).toBe('report');
+    expect(await client.downloadFile('https://files.slack.com/files-pri/T123-F123/report.txt')).toBe('report');
     expect(requests).toHaveLength(2);
-    expect(requests[0]!.headers.get('Cookie')).toBe('d=xoxd-test');
+    expect(requests[0]!.headers.get('Cookie')).toBe('d=xoxd-test; dbd=opaque%2F%3D');
     expect(requests[1]!.url).toBe('https://downloads.example.com/signed/file.txt');
     expect(requests[1]!.headers.has('Cookie')).toBe(false);
     expect(requests[1]!.headers.has('Origin')).toBe(false);
@@ -474,6 +481,36 @@ describe('SlackClient.fetchFile', () => {
   const ok = (body = 'report') => () => new Response(body, { status: 200 });
 
   it.each([
+    ['api', false, false],
+    ['workspace', true, false],
+    ['files', true, true],
+  ] as const)('honors %s dbd scope on each download hop', async (scope, workspaceDbd, filesDbd) => {
+    const requests = scriptFetch([
+      redirectTo('https://example.slack.com/report.txt'),
+      redirectTo('https://other.slack.com/report.txt'),
+      ok(),
+    ]);
+    const client = new SlackClient({
+      workspace_id: 'T123',
+      workspace_name: 'Test Workspace',
+      auth_type: 'browser',
+      xoxd_token: 'xoxd-test',
+      xoxc_token: 'xoxc-test',
+      dbd_cookie: 'opaque%2F%3D',
+      dbd_download_scope: scope,
+      workspace_url: 'https://example.slack.com',
+    });
+
+    expect(await client.downloadFile(FILE_URL)).toBe('report');
+    const expectedCookie = (includesDbd: boolean) => includesDbd ? 'd=xoxd-test; dbd=opaque%2F%3D' : 'd=xoxd-test';
+    expect(requests.map(({ headers }) => headers.get('Cookie'))).toEqual([
+      expectedCookie(filesDbd),
+      expectedCookie(workspaceDbd),
+      'd=xoxd-test',
+    ]);
+  });
+
+  it.each([
     ['a non-HTTPS URL', 'http://files.slack.com/files-pri/T123-F123/report.txt', 'Download failed: URL is not hosted by Slack'],
     ['a look-alike host', 'https://files.slack.com.evil.com/report.txt', 'Download failed: URL is not hosted by Slack'],
     ['the bare slack.com apex', 'https://slack.com/report.txt', 'Download failed: URL is not hosted by Slack'],
@@ -507,6 +544,26 @@ describe('SlackClient.fetchFile', () => {
     await client.fetchFile(FILE_URL);
 
     expect(requests[0]!.headers.get('Cookie')).toBe('d=xoxd-a%2Fb%2Bc%3D');
+  });
+
+  it("sends the browser workspace's stored User-Agent, or the default without one", async () => {
+    const requests = scriptFetch([ok(), ok()]);
+    const config = {
+      workspace_id: 'T123',
+      workspace_name: 'Test Workspace',
+      auth_type: 'browser' as const,
+      xoxd_token: 'xoxd-test',
+      xoxc_token: 'xoxc-test',
+      workspace_url: 'https://example.slack.com',
+    };
+
+    await new SlackClient({ ...config, user_agent: 'Mozilla/5.0 (X11; Linux x86_64) Chrome/142.0.0.0' }).fetchFile(FILE_URL);
+    await new SlackClient(config).fetchFile(FILE_URL);
+
+    expect(requests.map((r) => r.headers.get('User-Agent'))).toEqual([
+      'Mozilla/5.0 (X11; Linux x86_64) Chrome/142.0.0.0',
+      'Mozilla/5.0 (compatible; SlackCLI/0.1.0)',
+    ]);
   });
 
   it('drops bearer credentials on an off-Slack hop and restores them when a later hop returns to Slack', async () => {
@@ -677,6 +734,24 @@ describe('SlackClient.updateMessage', () => {
 
     expect(client.calls[0]!.params.parse).toBe('none');
   });
+
+  it('sends blocks alongside the fallback text when given (#591)', async () => {
+    const client = new TestSlackClient();
+    const blocks = [
+      { type: 'section', text: { type: 'mrkdwn', text: 'Fixed' } },
+      { type: 'image', slack_file: { id: 'F0123456789' }, alt_text: 'chart.png' },
+    ];
+
+    await client.updateMessage('C123', '1234567890.123456', 'Fixed', blocks);
+
+    expect(client.calls[0]!.params).toEqual({
+      channel: 'C123',
+      ts: '1234567890.123456',
+      text: 'Fixed',
+      parse: 'none',
+      blocks,
+    });
+  });
 });
 
 describe('SlackClient.deleteMessage', () => {
@@ -823,6 +898,33 @@ describe('SlackClient.deleteDraft', () => {
 });
 
 describe('SlackClient.postMessage', () => {
+  it('sends reply_broadcast only when it is true', async () => {
+    const client = new TestSlackClient();
+
+    await client.postMessage('C123', 'Fixed', { thread_ts: '1234567890.000001', reply_broadcast: true });
+    await client.postMessage('C123', 'Fixed', { thread_ts: '1234567890.000001', reply_broadcast: false });
+
+    expect(client.calls.map((call) => call.params)).toEqual([
+      { channel: 'C123', text: 'Fixed', thread_ts: '1234567890.000001', reply_broadcast: true },
+      { channel: 'C123', text: 'Fixed', thread_ts: '1234567890.000001' },
+    ]);
+  });
+
+  it('sends unfurl_links and unfurl_media only when set, keeping an explicit false', async () => {
+    const client = new TestSlackClient();
+
+    await client.postMessage('C123', 'plain');
+    await client.postMessage('C123', 'quiet', { unfurl_links: false, unfurl_media: false });
+
+    expect(client.calls).toEqual([
+      { method: 'chat.postMessage', params: { channel: 'C123', text: 'plain' } },
+      {
+        method: 'chat.postMessage',
+        params: { channel: 'C123', text: 'quiet', unfurl_links: false, unfurl_media: false },
+      },
+    ]);
+  });
+
   it('passes native table blocks with rich-text links to chat.postMessage', async () => {
     const client = new TestSlackClient();
     const blocks = [{
@@ -1978,6 +2080,18 @@ describe('SlackClient standard-path transport failures', () => {
     expect(error.httpStatus).toBe(503);
   });
 
+  it.each([401, 403])('does not mark a standard-token HTTP %p as a rejected browser session (#574)', async (status) => {
+    const sdkError = Object.assign(new Error(`An HTTP protocol error occurred: statusCode = ${status}`), {
+      code: 'slack_webapi_http_error',
+      statusCode: status,
+    });
+    const error = await failingWith(sdkError).testAuth().catch((err) => err);
+    expect(error).toBeInstanceOf(SlackTransportError);
+    expect(error.httpStatus).toBe(status);
+    expect(error.sessionRejected).toBe(false);
+    expect(error.hint).toBeUndefined();
+  });
+
   it('reports a rate-limited call as a transport error with status 429 and the wait', async () => {
     const sdkError = Object.assign(new Error('A rate-limit has been reached, you may retry this request in 30 seconds'), {
       code: 'slack_webapi_rate_limited_error',
@@ -2024,6 +2138,53 @@ describe('SlackClient standard-path transport failures', () => {
     expect(sdkRetryConfig(new SlackClient(config, { sdkRetries: 0 }))).toEqual({ retries: 0 });
     // The SDK default (ten retries) stays in place for every other command.
     expect(sdkRetryConfig(new SlackClient(config)).retries).toBe(10);
+  });
+});
+
+describe('SlackClient.listSavedItems (#438)', () => {
+  function clientFor(authType: 'browser' | 'standard'): { client: SlackClient; request: ReturnType<typeof spyOn> } {
+    const client = new SlackClient(authType === 'browser'
+      ? {
+        workspace_id: 'T123',
+        workspace_name: 'Test Workspace',
+        auth_type: 'browser',
+        xoxd_token: 'xoxd-test',
+        xoxc_token: 'xoxc-test',
+        workspace_url: 'https://example.slack.com',
+      }
+      : { workspace_id: 'T123', workspace_name: 'Test Workspace', auth_type: 'standard', token: 'xoxb-test', token_type: 'bot' });
+    const request = spyOn(client, 'request').mockResolvedValue({ ok: true });
+    return { client, request };
+  }
+
+  it('sends the page size to saved.list as limit, since Slack ignores count', async () => {
+    const { client, request } = clientFor('browser');
+    await client.listSavedItems({ count: 20, cursor: 'abc' });
+    expect(request).toHaveBeenCalledWith('saved.list', { limit: 20, cursor: 'abc' });
+  });
+
+  it('caps limit at 50, above which saved.list answers invalid_arguments', async () => {
+    const { client, request } = clientFor('browser');
+    await client.listSavedItems({ count: 100 });
+    expect(request).toHaveBeenCalledWith('saved.list', { limit: 50 });
+  });
+
+  it('passes the view filter to saved.list', async () => {
+    const { client, request } = clientFor('browser');
+    await client.listSavedItems({ count: 50, filter: 'completed' });
+    expect(request).toHaveBeenCalledWith('saved.list', { limit: 50, filter: 'completed' });
+  });
+
+  it('sends no filter or page size when none is given', async () => {
+    const { client, request } = clientFor('browser');
+    await client.listSavedItems();
+    expect(request).toHaveBeenCalledWith('saved.list', {});
+  });
+
+  it('keeps count and drops the filter for stars.list', async () => {
+    const { client, request } = clientFor('standard');
+    await client.listSavedItems({ count: 100, cursor: 'abc', filter: 'completed' });
+    expect(request).toHaveBeenCalledWith('stars.list', { count: 100, cursor: 'abc' });
   });
 });
 

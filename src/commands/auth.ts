@@ -28,6 +28,7 @@ import { confirmWrite } from './usergroups.ts';
 import { describeCommand, type CommandHelp } from '../lib/help.ts';
 import type { IdentityResult, SecretBackend } from '../types/index.ts';
 import { failCommand } from '../lib/command-errors.ts';
+import { browserSessionRejectedHint, isBrowserSessionRejection } from '../lib/slack-client.ts';
 
 // --help content, kept apart from the command chains below (#324).
 const HELP = {
@@ -124,8 +125,10 @@ const HELP = {
       '{ status, profile, workspace_id, workspace_name, auth_type, source, ... }. status is ok (adds user, ' +
       'user_id, bot_id?), auth_failed (adds error: { code, meaning, fix }) or unreachable (adds error: { message, http_status? }).',
     notes: [
-      'source says where the selection came from: flag (--workspace), env (SLACKCLI_WORKSPACE) or default.',
-      'Exits 1 when Slack refuses the credentials or cannot be reached; the output is still printed.',
+      'source says where the selection came from: flag (--workspace), env (SLACKCLI_WORKSPACE), ' +
+        'env_token (SLACKCLI_TOKEN or SLACK_BOT_TOKEN, nothing stored; profile is the variable name) or default.',
+      'Exits 1 when Slack refuses the credentials or cannot be reached; the output is still printed. ' +
+        'With an env token there is no stored profile to print, so it fails with an error object instead.',
     ],
   },
   setDefault: {
@@ -195,8 +198,8 @@ const HELP = {
       'Prefer --from-clipboard or stdin over the argument: an argument lands in shell history.',
       'With --login the profile also keeps the copied request\'s full Cookie header (stored like the tokens) and its ' +
         'browser headers, and every call replays them, so Slack Enterprise Grid sees the same client as the browser.',
-      'Without --login it stores nothing, but prints the full xoxd/xoxc tokens on stdout as a ready-to-run ' +
-        '"auth login-browser" command: do not capture or log that output. With --login only a 20-character prefix is shown.',
+      'Without --login it stores nothing: it prints the workspace and whether each token was found, with its length. ' +
+        'No token value or prefix is ever printed.',
     ],
   },
   migrateSecrets: {
@@ -277,10 +280,13 @@ async function loginWithParsedTokens(parsed: ParsedCurlResult, secretBackend: Se
       parsed.xoxd,
       parsed.xoxc,
       parsed.workspaceUrl,
-      parsed.workspaceName,
-      undefined,
-      secretBackend,
-      { cookie: parsed.cookie, request: parsed.request }
+      {
+        workspaceName: parsed.workspaceName,
+        secretBackend,
+        userAgent: parsed.userAgent,
+        dbdCookie: parsed.dbd,
+        captured: { cookie: parsed.cookie, request: parsed.request },
+      },
     );
     spinner.succeed('Authentication successful!');
     success(`Authenticated as workspace: ${config.workspace_name}`);
@@ -306,14 +312,30 @@ function describeCapturedRequest(parsed: Pick<ParsedCurlResult, 'cookie' | 'requ
   ].join(', ');
 }
 
-function printLoginHint(parsed: ParsedCurlResult): void {
+// Placeholders only: the extracted tokens are full session credentials and
+// must never reach stdout, where recordings, CI logs and agents capture them
+// (#514).
+function printLoginHint(workspaceUrl: string): void {
   writeText(chalk.bold('To login with these tokens, run:\n'));
   writeText(chalk.cyan('  slackcli auth parse-curl --login'));
   writeText(chalk.gray('\nOr manually (keeps only the two tokens, not the browser\'s headers and cookies):\n'));
   writeText(`  slackcli auth login-browser \\`);
-  writeText(`    --xoxd="${parsed.xoxd}" \\`);
-  writeText(`    --xoxc="${parsed.xoxc}" \\`);
-  writeText(`    --workspace-url="${parsed.workspaceUrl}"\n`);
+  writeText(`    --xoxd="<xoxd-token>" \\`);
+  writeText(`    --xoxc="<xoxc-token>" \\`);
+  writeText(`    --workspace-url="${workspaceUrl}"\n`);
+}
+
+// The HTTP status of a browser session Slack refused outright (401/403), which
+// is not a connection problem even though no Slack answer came back (#568).
+function rejectedSessionStatus(identity: IdentityResult): number | undefined {
+  if (identity.status !== 'unreachable' || identity.auth_type !== 'browser') return undefined;
+  const status = identity.error.http_status;
+  return isBrowserSessionRejection(status) ? status : undefined;
+}
+
+function whoamiFailureLine(status: 'auth_failed' | 'unreachable', rejectedStatus: number | undefined): string {
+  if (status === 'auth_failed') return 'Slack refused the credentials';
+  return rejectedStatus === undefined ? 'Slack could not be reached' : 'Slack refused the browser session';
 }
 
 // `auth list` keeps its own text failure (the error as the hint line); under
@@ -373,6 +395,13 @@ export function createAuthCommand(): Command {
     .option('--secret-backend <backend>', 'Where to store credentials for a NEW profile: file (default) or keychain (macOS only)', 'file')
     .action(async (options) => {
       const secretBackend = resolveSecretBackend(options.secretBackend);
+      // The host the session cookie and token are sent to: refuse it before
+      // anything is (#513). authenticateBrowser() checks it again.
+      if (!isSlackWorkspaceUrl(options.workspaceUrl)) {
+        error('--workspace-url must be an https slack.com workspace URL');
+        console.error(chalk.dim('   e.g. https://myteam.slack.com'));
+        process.exit(1);
+      }
       const spinner = ora('Authenticating...').start();
 
       try {
@@ -380,9 +409,11 @@ export function createAuthCommand(): Command {
           options.xoxd,
           options.xoxc,
           options.workspaceUrl,
-          options.workspaceName,
-          options.profile,
-          secretBackend
+          {
+            workspaceName: options.workspaceName,
+            profile: options.profile,
+            secretBackend,
+          },
         );
 
         spinner.succeed('Authentication successful!');
@@ -537,12 +568,12 @@ export function createAuthCommand(): Command {
         return;
       }
 
+      const rejectedStatus = rejectedSessionStatus(identity);
+
       if (identity.status === 'ok') {
         spinner.succeed('Credentials verified');
       } else {
-        spinner.fail(
-          identity.status === 'auth_failed' ? 'Slack refused the credentials' : 'Slack could not be reached'
-        );
+        spinner.fail(whoamiFailureLine(identity.status, rejectedStatus));
         // Not process.exit(): the output below must drain first (see writeJson).
         process.exitCode = 1;
       }
@@ -558,7 +589,9 @@ export function createAuthCommand(): Command {
       } else if (identity.status === 'unreachable') {
         error(
           identity.error.message,
-          'Slack could not be reached, so the credentials were not checked. Check the connection and try again.'
+          rejectedStatus === undefined
+            ? 'Slack could not be reached, so the credentials were not checked. Check the connection and try again.'
+            : browserSessionRejectedHint(rejectedStatus)
         );
       }
     });
@@ -683,10 +716,15 @@ export function createAuthCommand(): Command {
         writeText(`  Name: ${chalk.cyan(parsed.workspaceName)}`);
         writeText(`  URL:  ${chalk.cyan(parsed.workspaceUrl)}\n`);
 
-        const tokenLength = (token: string) => chalk.gray(`(${token.length} chars)`);
+        // Presence and length only, never a value or a prefix (#514).
+        const tokenFound = (token: string) => {
+          const length = `(${token.length} chars)`;
+          return `${chalk.green('found')} ${chalk.gray(length)}`;
+        };
         writeText(chalk.bold('Tokens:'));
-        writeText(`  xoxd: ${chalk.green(parsed.xoxd.substring(0, 20))}...${tokenLength(parsed.xoxd)}`);
-        writeText(`  xoxc: ${chalk.green(parsed.xoxc.substring(0, 20))}...${tokenLength(parsed.xoxc)}\n`);
+        writeText(`  xoxd: ${tokenFound(parsed.xoxd)}`);
+        writeText(`  xoxc: ${tokenFound(parsed.xoxc)}\n`);
+        if (parsed.dbd !== undefined) info('dbd cookie found');
         writeText(chalk.bold('Browser request (kept with --login, replayed on every call):'));
         writeText(`  ${describeCapturedRequest(parsed)}\n`);
 
@@ -694,7 +732,7 @@ export function createAuthCommand(): Command {
         if (options.login) {
           await loginWithParsedTokens(parsed, secretBackend);
         } else {
-          printLoginHint(parsed);
+          printLoginHint(parsed.workspaceUrl);
         }
       } catch (err: any) {
         error('Failed to parse cURL command', err.message);

@@ -70,7 +70,15 @@ export interface BrowserAuthConfig {
   // The full Cookie header the browser sent. A secret, stored through the
   // SecretStore as kind `cookie`; present exactly when `browser_request` is.
   cookie_header?: string;
+  dbd_cookie?: string;
+  dbd_download_scope?: DbdDownloadScope;
+  // The User-Agent of the browser the session came from, replayed on every
+  // request (src/lib/user-agent.ts). Not a secret. Absent on workspaces saved
+  // before it was captured and on login-browser ones.
+  user_agent?: string;
 }
+
+export type DbdDownloadScope = 'api' | 'workspace' | 'files';
 
 export type WorkspaceConfig = StandardAuthConfig | BrowserAuthConfig;
 
@@ -78,7 +86,10 @@ export type WorkspaceConfig = StandardAuthConfig | BrowserAuthConfig;
 // resolved through a SecretStore (src/lib/secret-store.ts), never through this.
 export type WorkspaceMetadata =
   | Omit<StandardAuthConfig, 'token'>
-  | Omit<BrowserAuthConfig, 'xoxc_token' | 'xoxd_token' | 'cookie_header'>;
+  | Omit<
+      BrowserAuthConfig,
+      'xoxc_token' | 'xoxd_token' | 'cookie_header' | 'dbd_cookie' | 'dbd_download_scope'
+    >;
 
 export interface WorkspacesData {
   default_workspace?: string;
@@ -136,6 +147,15 @@ export interface SlackFile {
   url_private_download?: string;
   permalink?: string;
   mode?: string;
+  // Audio and video clips: Slack's transcript as a WebVTT file, and its state.
+  vtt?: string;
+  transcription?: SlackFileTranscription;
+}
+
+export interface SlackFileTranscription {
+  status?: string;
+  locale?: string;
+  preview?: { content?: string; has_more?: boolean };
 }
 
 export interface SlackMessage {
@@ -233,13 +253,17 @@ export interface SlackAuthTestResponse {
 }
 
 // Where the effective workspace selector came from, highest precedence first:
-// the `--workspace` flag, `SLACKCLI_WORKSPACE`, or the stored default.
-export type WorkspaceSelectorSource = 'flag' | 'env' | 'default';
+// the `--workspace` flag, `SLACKCLI_WORKSPACE`, a token in the environment
+// (`SLACKCLI_TOKEN` / `SLACK_BOT_TOKEN`, nothing stored), or the stored default.
+export type WorkspaceSelectorSource = 'flag' | 'env' | 'env_token' | 'default';
 
 // What `auth whoami` knows about a profile before Slack answers. Never a
 // credential: only names, IDs, the auth type and where the selection came from.
 interface IdentityProfile {
-  /** The key the profile is stored under: its name, or the team id. */
+  /**
+   * The key the profile is stored under: its name, or the team id. For an
+   * `env_token` source, the name of the variable that held the token.
+   */
   profile: string;
   workspace_id: string;
   workspace_name: string;
@@ -613,15 +637,21 @@ export interface DryRunWorkspace {
   name: string;
   id: string;
   // The profile key the workspace is stored under (its workspace ID when no
-  // profile name was given at login).
+  // profile name was given at login). With a token from the environment,
+  // nothing is stored and this is the variable's name, e.g. SLACK_BOT_TOKEN.
   profile: string;
 }
 
 export interface DryRunTarget {
-  // channel | user | message | draft | usergroup | scheduled_message | emoji | canvas
+  // channel | user | group_dm | message | draft | usergroup | scheduled_message | emoji | canvas
   kind: string;
-  // Absent only when the write creates the target (usergroups create).
+  // Absent only when the write creates the target (usergroups create), or when
+  // the target is a set of users rather than one id (group_dm uses `ids`).
   id?: string;
+  // The user ids of a multi-person DM (kind "group_dm"); set instead of `id`.
+  // No display-name lookup is done for a group DM, so the preview shows the
+  // joined user set, never a (failing) users.info on a comma list.
+  ids?: string[];
   // Looked up for display when Slack answers; omitted when it does not.
   name?: string;
   // The message a write acts on (messages edit, messages react).

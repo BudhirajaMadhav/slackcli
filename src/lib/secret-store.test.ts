@@ -1,4 +1,7 @@
-import { afterEach, describe, expect, it } from 'bun:test';
+import { afterEach, beforeEach, describe, expect, it } from 'bun:test';
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { resetSync, type LogRecord } from '@logtape/logtape';
 import { configureLogging } from './logger.ts';
 import {
@@ -109,8 +112,8 @@ describe('metadataOf', () => {
     expect(JSON.stringify(meta)).not.toContain('xoxb-abc');
   });
 
-  it('strips both browser credentials', () => {
-    const meta = metadataOf(browser());
+  it('strips browser credentials, including dbd', () => {
+    const meta = metadataOf(browser({ dbd_cookie: 'browser.secret', dbd_download_scope: 'api' }));
     expect(meta).toEqual({
       workspace_id: 'T1',
       workspace_name: 'Acme',
@@ -140,7 +143,11 @@ describe('credential helpers over a backend', () => {
 
   it('round-trips a config through metadata plus the store', async () => {
     const store = new MemoryStore();
-    for (const config of [standard(), browser()] as WorkspaceConfig[]) {
+    for (const config of [
+      standard(),
+      browser({ dbd_cookie: 'browser.secret' }),
+      browser({ dbd_cookie: 'browser.secret', dbd_download_scope: 'api' }),
+    ] as WorkspaceConfig[]) {
       await storeCredentials(store, 'p', config);
       expect(await loadCredentials(store, 'p', metadataOf(config))).toEqual(config);
     }
@@ -273,28 +280,39 @@ describe('FileSecretStore', () => {
   });
 
   it('round-trips a config through metadata plus the inline store', async () => {
-    const config = browser({ profile: 'work', user_id: 'U9' });
+    const config = browser({
+      profile: 'work',
+      user_id: 'U9',
+      dbd_cookie: 'browser.secret',
+      dbd_download_scope: 'api',
+    });
     const data: WorkspacesData = { workspaces: { work: metadataOf(config) as WorkspaceConfig } };
     const store = new FileSecretStore(data);
     await storeCredentials(store, 'work', config);
-    expect(data.workspaces.work).toEqual(config);
+    const { dbd_download_scope: _scope, ...inline } = config;
+    expect(data.workspaces.work).toEqual({
+      ...inline,
+      dbd_cookie: 'api browser.secret',
+    });
     expect(await loadCredentials(store, 'work', metadataOf(data.workspaces.work))).toEqual(config);
   });
 });
 
 describe('MacOSKeychainSecretStore', () => {
   // A fake `security` CLI: scripted responses per call, and records every
-  // invocation so tests can assert on the exact argv used.
+  // invocation so tests can assert on the exact argv and stdin used.
   function fakeRunner(script: SecurityCliResult[]) {
     const calls: string[][] = [];
+    const inputs: Array<string | undefined> = [];
     let i = 0;
-    const run = async (args: string[]) => {
+    const run = async (args: string[], input?: string) => {
       calls.push(args);
+      inputs.push(input);
       const result = script[Math.min(i, script.length - 1)];
       i++;
       return result;
     };
-    return { run, calls };
+    return { run, calls, inputs };
   }
 
   const ok = (stdout = ''): SecurityCliResult => ({ code: 0, stdout, stderr: '' });
@@ -316,10 +334,93 @@ describe('MacOSKeychainSecretStore', () => {
   });
 
   it('writes with -U so a refresh updates in place rather than failing "already exists"', async () => {
-    const { run, calls } = fakeRunner([ok()]);
+    const { run, calls, inputs } = fakeRunner([ok()]);
     const store = new MacOSKeychainSecretStore(run, 'darwin');
     await store.set('T1:token', 'xoxb-new');
-    expect(calls[0]).toEqual(['add-generic-password', '-a', 'T1:token', '-s', 'slackcli', '-w', 'xoxb-new', '-U']);
+    expect(calls[0]).toEqual(['-i']);
+    expect(inputs[0]).toBe('add-generic-password -a "T1:token" -s slackcli -w "xoxb-new" -U\n');
+  });
+
+  it('passes the secret on stdin, never in argv (#515)', async () => {
+    const { run, calls, inputs } = fakeRunner([ok()]);
+    const store = new MacOSKeychainSecretStore(run, 'darwin');
+    const xoxd = 'xoxd-a%2Fb%2Bc%3D%3D/+=';
+    await store.set('work:xoxd', xoxd);
+    expect(calls[0].some((arg) => arg.includes('xoxd-'))).toBe(false);
+    // The xoxd alphabet needs no escaping inside double quotes.
+    expect(inputs[0]).toContain(`-w "${xoxd}" -U`);
+  });
+
+  it('escapes backslashes and double quotes so the parser reads the exact value back', async () => {
+    const { run, inputs } = fakeRunner([ok()]);
+    const store = new MacOSKeychainSecretStore(run, 'darwin');
+    await store.set('my "team" profile:token', 'a\\b"c d\'e');
+    expect(inputs[0]).toBe(
+      'add-generic-password -a "my \\"team\\" profile:token" -s slackcli -w "a\\\\b\\"c d\'e" -U\n',
+    );
+  });
+
+  it('passes a non-ASCII profile key through unchanged', async () => {
+    const { run, inputs } = fakeRunner([ok()]);
+    const store = new MacOSKeychainSecretStore(run, 'darwin');
+    await store.set('équipe:token', 'xoxb-1');
+    expect(inputs[0]).toContain('-a "équipe:token"');
+  });
+
+  it.each([
+    ['a line feed', 'xoxb-a\nadd-generic-password -a x -s y -w z'],
+    ['a carriage return', 'xoxb-a\rb'],
+    ['a NUL', 'xoxb-a\0b'],
+    ['a tab', 'xoxb-a\tb'],
+    ['non-ASCII text', 'xoxb-équipe'],
+  ])('refuses a value containing %s without running the CLI', async (_label, value) => {
+    const { run, calls } = fakeRunner([ok()]);
+    const store = new MacOSKeychainSecretStore(run, 'darwin');
+    const err = await store.set('T1:token', value).catch((e) => e);
+    expect(err).toBeInstanceOf(Error);
+    expect(err.message).toContain('outside printable ASCII');
+    expect(err.message).not.toContain(value);
+    expect(calls).toHaveLength(0);
+  });
+
+  it('refuses a profile key containing a line break without running the CLI', async () => {
+    const { run, calls } = fakeRunner([ok()]);
+    const store = new MacOSKeychainSecretStore(run, 'darwin');
+    await expect(store.set('evil\nprofile:token', 'xoxb-1')).rejects.toThrow('line break or NUL');
+    expect(calls).toHaveLength(0);
+  });
+
+  it('refuses a command line security -i would split, and accepts one just under the limit', async () => {
+    const { run, calls } = fakeRunner([ok()]);
+    const store = new MacOSKeychainSecretStore(run, 'darwin');
+    const overhead = 'add-generic-password -a "T1:token" -s slackcli -w "" -U'.length;
+    const tooLong = 'x'.repeat(4095 - overhead);
+    const err = await store.set('T1:token', tooLong).catch((e) => e);
+    expect(err.message).toContain('too long');
+    expect(err.message).not.toContain(tooLong);
+    expect(calls).toHaveLength(0);
+
+    await store.set('T1:token', 'x'.repeat(4094 - overhead));
+    expect(calls).toHaveLength(1);
+  });
+
+  it('counts the line limit in bytes, not characters', async () => {
+    const { run, calls } = fakeRunner([ok()]);
+    const store = new MacOSKeychainSecretStore(run, 'darwin');
+    const key = 'é:token';
+    const overhead = Buffer.byteLength(`add-generic-password -a "${key}" -s slackcli -w "" -U`);
+    // The key's two-byte character puts this one byte over the limit, though
+    // it is one character under it.
+    await expect(store.set(key, 'x'.repeat(4095 - overhead))).rejects.toThrow('too long');
+    expect(calls).toHaveLength(0);
+  });
+
+  it('reads and deletes without sending anything on stdin', async () => {
+    const { run, inputs } = fakeRunner([ok('v'), ok()]);
+    const store = new MacOSKeychainSecretStore(run, 'darwin');
+    await store.get('T1:token');
+    await store.delete('T1:token');
+    expect(inputs).toEqual([undefined, undefined]);
   });
 
   it('treats deleting an absent item as success', async () => {
@@ -367,6 +468,38 @@ describe('runSecurityCli (the real, non-injected default)', () => {
     const { runSecurityCli } = await import('./secret-store.ts');
     expect(typeof runSecurityCli).toBe('function');
   });
+
+  // A stand-in `security` on PATH proves the real spawn wiring: argv and stdin
+  // arrive separately, and the exit code and output come back.
+  describe.skipIf(process.platform === 'win32')('with a stand-in security binary', () => {
+    const originalPath = process.env.PATH;
+    let binDir = '';
+
+    beforeEach(() => {
+      binDir = mkdtempSync(join(tmpdir(), 'slackcli-security-'));
+      const script = join(binDir, 'security');
+      writeFileSync(script, '#!/bin/sh\necho "argv:$*"\ncat >&2\nexit 7\n');
+      chmodSync(script, 0o700);
+      process.env.PATH = `${binDir}:${originalPath}`;
+    });
+
+    afterEach(() => {
+      process.env.PATH = originalPath;
+      rmSync(binDir, { recursive: true, force: true });
+    });
+
+    it('writes input to stdin, not argv, and returns the exit code and output', async () => {
+      const { runSecurityCli } = await import('./secret-store.ts');
+      const result = await runSecurityCli(['-i'], 'add-generic-password -w "s3cret"\n');
+      expect(result).toEqual({ code: 7, stdout: 'argv:-i', stderr: 'add-generic-password -w "s3cret"' });
+    });
+
+    it('closes stdin when there is no input', async () => {
+      const { runSecurityCli } = await import('./secret-store.ts');
+      const result = await runSecurityCli(['find-generic-password']);
+      expect(result).toEqual({ code: 7, stdout: 'argv:find-generic-password', stderr: '' });
+    });
+  });
 });
 
 describe('credentialsMatch', () => {
@@ -379,6 +512,11 @@ describe('credentialsMatch', () => {
   it('checks both browser secrets, not just one', () => {
     expect(credentialsMatch(browser(), browser({ xoxc_token: 'different' }))).toBe(false);
     expect(credentialsMatch(browser(), browser({ xoxd_token: 'different' }))).toBe(false);
+    expect(credentialsMatch(browser({ dbd_cookie: 'value' }), browser({ dbd_cookie: 'other' }))).toBe(false);
+    expect(credentialsMatch(
+      browser({ dbd_cookie: 'value', dbd_download_scope: 'api' }),
+      browser({ dbd_cookie: 'value', dbd_download_scope: 'files' }),
+    )).toBe(false);
   });
 });
 
@@ -495,9 +633,17 @@ describe('browser Cookie header (kind "cookie")', () => {
   function fakeKeychain(): { store: MacOSKeychainSecretStore; items: Map<string, string> } {
     const items = new Map<string, string>();
     const account = (args: string[]) => args[args.indexOf('-a') + 1];
-    const run = async (args: string[]): Promise<SecurityCliResult> => {
+    // Writes arrive on stdin as one `security -i` command line (#515).
+    const quoted = String.raw`"((?:[^"\\]|\\.)*)"`;
+    const addLine = new RegExp(String.raw`^add-generic-password -a ${quoted} -s \S+ -w ${quoted} -U\n$`);
+    const unquote = (value: string) => value.replace(/\\(.)/g, '$1');
+    const run = async (args: string[], input?: string): Promise<SecurityCliResult> => {
+      const add = input === undefined ? null : addLine.exec(input);
+      if (add) {
+        items.set(unquote(add[1]), unquote(add[2]));
+        return { code: 0, stdout: '', stderr: '' };
+      }
       const key = account(args);
-      if (args[0] === 'add-generic-password') items.set(key, args[args.indexOf('-w') + 1]);
       if (args[0] === 'find-generic-password') {
         const value = items.get(key);
         return value === undefined ? { code: 44, stdout: '', stderr: 'could not be found' } : { code: 0, stdout: value, stderr: '' };
@@ -536,7 +682,7 @@ describe('browser Cookie header (kind "cookie")', () => {
 
     const loaded = await loadCredentials(store, 'T1', metadataOf(browser()));
 
-    expect(asked).toEqual(['T1:xoxc', 'T1:xoxd']);
+    expect(asked).toEqual(['T1:xoxc', 'T1:xoxd', 'T1:dbd']);
     expect(loaded).toEqual(browser());
   });
 

@@ -315,6 +315,7 @@ slackcli conversations mark-read C1234567890 --ts 1234567890.123456   # acknowle
 ```bash
 slackcli messages send --recipient-id=C1234567890 --message="Hello team!"
 slackcli messages send --permalink="$LINK" --message="On it"      # replies in-thread
+slackcli messages send --permalink="$LINK" --message="Results" --broadcast --file=./chart.png
 slackcli messages send --recipient-id=C123 --file=./report.pdf --message="Latest numbers"
 slackcli messages send --recipient-id=C123 --blocks=@blocks.json
 slackcli messages send --recipient-id=C123 --message-file=./release-notes.md
@@ -370,11 +371,13 @@ slackcli saved add --permalink="$LINK" --due "2026-10-12 09:50"   # browser auth
 slackcli saved complete --permalink="$LINK"
 slackcli canvas list --channel=C1234567890
 slackcli canvas read F1234567890             # Canvas -> Markdown
+slackcli canvas comments F1234567890         # comments and replies
 slackcli canvas sections F1234567890 --type h2   # section IDs (app token)
 slackcli canvas create --title Notes --markdown-file ./notes.md   # app token
 slackcli canvas edit F1234567890 --operation insert_at_end --markdown-file ./more.md
 slackcli files info F1234567890
 slackcli files read F1234567890              # email plain_text or original text
+slackcli files transcript F1234567890        # full transcript of an audio/video clip
 slackcli files download F1234567890 --output ./report.pdf
 slackcli update check                        # is there a newer version?
 slackcli update                              # install it
@@ -508,7 +511,7 @@ Looking for a place to start? Try
 [`good first issue`](https://github.com/shaharia-lab/slackcli/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22)
 or [`help wanted`](https://github.com/shaharia-lab/slackcli/issues?q=is%3Aissue+is%3Aopen+label%3A%22help+wanted%22).
 
-The full policy is in [CONTRIBUTING.md](CONTRIBUTING.md) and [CLAUDE.md](CLAUDE.md).
+The full policy is in [CONTRIBUTING.md](CONTRIBUTING.md) and [AGENTS.md](AGENTS.md).
 Security issues go through [SECURITY.md](SECURITY.md) — never a public issue.
 
 ### Contributors

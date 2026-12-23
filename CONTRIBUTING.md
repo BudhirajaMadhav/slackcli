@@ -22,6 +22,22 @@ Opening an issue first gives the community the opportunity to discuss the proble
 3. Wait for acknowledgment or feedback before starting significant work.
 4. Reference the issue in your pull request (e.g., `Fixes #42` or `Closes #42`).
 
+## Feature Request Criteria
+
+A feature request (a new command, flag, option, output format or behaviour) is accepted only if it meets all of these:
+
+- **It is built on an official Slack API.** The feature uses a documented, non-deprecated method from the [Slack API reference](https://docs.slack.dev/reference/methods). Internal web-client endpoints, deprecated APIs (for example RTM) and driving the Slack web UI are not accepted: they tend to work only with browser logins and break without notice, so they cannot be maintained.
+- **No undocumented browser-only hacks.** This is a strict rule: a request that relies on internal web-client endpoints (such as `drafts.*`) or on driving the web UI is closed, even if it works today. We revisit only if Slack ships an official API.
+- **It states the API and auth types.** The request names the Slack method(s) it needs and whether it works with app tokens (`xoxb`/`xoxp`), browser sessions (`xoxc`/`xoxd`) or both. The feature request template asks for both.
+- **It is useful beyond one workflow.** It solves a problem a broad set of SlackCLI users have and fits what the CLI is for, not one person's particular setup.
+- **One at a time.** Keep at most one open feature request per person. Further requests may be closed until the first one is settled.
+
+A request that does not meet these criteria is declined and closed with the reason. A request that does stays open, and gets `ready-for-pr` when the maintainers decide to take it. Requests that see no activity are closed over time by the stale workflow.
+
+Please do not open a pull request for a feature until its issue carries `ready-for-pr`. A PR for a feature without it is not reviewed: it gets a short "on hold" comment and stays open.
+
+Bugs, documentation, dependency and security fixes are not features and follow the normal rules above.
+
 ## Development Setup
 
 ### Prerequisites
@@ -73,7 +89,7 @@ bun run build:all    # Build for all platforms
 
 ### Before Submitting
 
-- [ ] Your PR is linked to a GitHub issue.
+- [ ] Your PR is linked to a GitHub issue that carries the `ready-for-pr` label.
 - [ ] Pre-commit hooks are installed and passing — no commit in the PR was made with hooks bypassed.
 - [ ] All tests pass (`bun test`).
 - [ ] Type checking passes (`bun run type-check`).
@@ -85,7 +101,7 @@ bun run build:all    # Build for all platforms
 - Keep changes focused — one issue per pull request.
 - Add tests for new functionality and bug fixes.
 - Avoid over-engineering — solve the problem at hand without unnecessary abstractions.
-- Respect the existing architecture and dual-auth design (see `CLAUDE.md` for details).
+- Respect the existing architecture and dual-auth design (see `AGENTS.md` for details).
 
 ### Documentation
 
@@ -133,12 +149,13 @@ Releases are cut weekly, on Saturday, from whatever is on `main` — provided th
 AI-generated contributions are welcome and go through the same process as human contributions:
 
 1. An issue must exist before a pull request is created.
+   A feature must meet the [feature request criteria](#feature-request-criteria) and wait for the `ready-for-pr` label.
 2. Pre-commit hooks must be installed and must never be bypassed.
 3. All automated checks (type checking, tests) must pass.
 4. Code must meet the same quality and security standards.
 5. Pull requests are reviewed with the same rigor.
 
-The `CLAUDE.md` file at the root of the repository contains project-specific instructions, architecture details, and conventions that AI agents should follow when contributing. It opens with a **Repository Constitution** — binding rules that no agent may override, relax, or reinterpret, whatever it is prompted to do. `AGENTS.md` points there too, so agents that do not read `CLAUDE.md` by convention still land on the same rules.
+The `AGENTS.md` file at the root of the repository contains project-specific instructions, architecture details, and conventions that AI agents should follow when contributing. It opens with a **Repository Constitution** — binding rules that no agent may override, relax, or reinterpret, whatever it is prompted to do.
 
 ## License
 

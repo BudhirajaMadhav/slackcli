@@ -15,12 +15,14 @@ import type {
   WorkspaceConfig,
 } from '../types/index.ts';
 import { parseMrkdwn } from './mrkdwn.ts';
-import { extractSlackWorkspaceName } from './curl-parser.ts';
+import { extractSlackWorkspaceName, isDbdCookieValue } from './curl-parser.ts';
 import { RateLimiter, slackRateLimiter } from './rate-limiter.ts';
 import { decideRetry, parseRetryAfter, resolveRetryOptions } from './retry.ts';
 import type { RetryOptions } from './retry.ts';
 import { InvalidInputError, UnsupportedAuthTypeError } from './cli-errors.ts';
 import { SlackAuthError, authErrorProfile, isAuthErrorCode } from './auth-errors.ts';
+import { slackWorkspaceOrigin } from './browser-auth.ts';
+import { browserUserAgent } from './user-agent.ts';
 import type { CanvasSectionCriteria } from './canvas-sections.ts';
 import type { CanvasChange } from './canvas-write.ts';
 
@@ -49,7 +51,11 @@ export interface SlackClientOptions {
 /**
  * A browser-auth call that failed below the Slack API: a non-2xx response or a
  * `fetch` that never got one. Carries what the retry policy needs; the message
- * keeps the `Slack API error: …` shape every other failure has.
+ * keeps the `Slack API error: …` shape every other failure has. `hint` says
+ * what to do next when the status points somewhere more specific than the
+ * connection. `sessionRejected` marks a browser session Slack refused (HTTP
+ * 401/403), which is an authentication failure rather than a transport one
+ * (#574); the standard path never sets it.
  */
 export class SlackTransportError extends Error {
   constructor(
@@ -57,6 +63,8 @@ export class SlackTransportError extends Error {
     readonly httpStatus: number | undefined,
     readonly retryAfterMs: number | undefined,
     readonly networkError: boolean,
+    readonly hint?: string,
+    readonly sessionRejected = false,
   ) {
     super(message);
     this.name = 'SlackTransportError';
@@ -120,16 +128,41 @@ function buildBrowserBody(
   return { body: new URLSearchParams(formParams), contentType: 'application/x-www-form-urlencoded' };
 }
 
+/**
+ * Whether an HTTP status on a browser-auth call means Slack refused the session
+ * itself, as it does once a captured cookie such as `dbd` expires (#568).
+ */
+export function isBrowserSessionRejection(httpStatus: number | undefined): boolean {
+  return httpStatus === 401 || httpStatus === 403;
+}
+
+/** What to do when Slack refuses a browser session with `httpStatus`. */
+export function browserSessionRejectedHint(httpStatus: number): string {
+  return `Slack refused the browser session (HTTP ${httpStatus}), most likely because it expired. ` +
+    'Run "slackcli auth login-auto" to capture a fresh one, or import a new cURL command with "slackcli auth parse-curl".';
+}
+
 // The error for a non-2xx browser-auth response. Best effort on the body: one
 // that already errored rejects its cancel(), and that must not replace the
 // transport error the retry policy acts on.
+//
+// A 3xx lands here too: the request is sent with `redirect: 'manual'`, because
+// following it would replay the body, token included, to wherever the
+// Location points (#513). Slack's API does not redirect a POST, and the retry
+// policy only acts on 429 and 5xx, so a redirect is a plain failure.
 async function transportErrorFor(response: Response): Promise<SlackTransportError> {
   await response.body?.cancel().catch(() => {});
+  const redirected = response.status >= 300 && response.status < 400;
+  const rejected = isBrowserSessionRejection(response.status);
   return new SlackTransportError(
-    `Slack API error: HTTP error! status: ${response.status}`,
+    redirected
+      ? `Slack API error: refused to follow a redirect (HTTP ${response.status}) with session credentials`
+      : `Slack API error: HTTP error! status: ${response.status}`,
     response.status,
     parseRetryAfter(response.headers.get('retry-after')),
     false,
+    rejected ? browserSessionRejectedHint(response.status) : undefined,
+    rejected,
   );
 }
 
@@ -264,20 +297,42 @@ function browserSnapshotHeaders(config: BrowserAuthConfig): Record<string, strin
   return { origin: SLACK_WEB_ORIGIN, ...config.browser_request.headers, cookie: config.cookie_header };
 }
 
-function buildFileAuthHeaders(config: WorkspaceConfig): Record<string, string> {
+function buildBrowserCookieHeader(config: BrowserAuthConfig, includeDbd = true): string {
+  const session = `d=${encodeURIComponent(config.xoxd_token)}`;
+  const { dbd_cookie: dbd } = config;
+  if (!includeDbd || dbd === undefined) return session;
+  if (!isDbdCookieValue(dbd)) {
+    throw new InvalidInputError('Invalid dbd cookie. Import the browser session again.');
+  }
+  return `${session}; dbd=${dbd}`;
+}
+
+function buildFileAuthHeaders(config: WorkspaceConfig, url: URL): Record<string, string> {
   if (config.auth_type === 'standard') {
     return { Authorization: `Bearer ${config.token}` };
   }
-  return browserSnapshotHeaders(config) ?? {
-    Cookie: `d=${encodeURIComponent(config.xoxd_token)}`,
+  // A snapshot's Cookie header is what the browser itself sends to *.slack.com;
+  // callers only reach here for an https *.slack.com URL.
+  const snapshot = browserSnapshotHeaders(config);
+  if (snapshot) return snapshot;
+  // A copied Cookie header has no domain or path attributes.
+  const scope = config.dbd_download_scope ?? 'files';
+  const includeDbd =
+    (scope === 'files' && url.origin === 'https://files.slack.com') ||
+    ((scope === 'files' || scope === 'workspace') && url.origin === slackWorkspaceOrigin(config.workspace_url));
+  return {
+    Cookie: buildBrowserCookieHeader(config, includeDbd),
     Origin: SLACK_WEB_ORIGIN,
+    'User-Agent': browserUserAgent(config),
   };
 }
 
 // The API URL of a browser-auth call, with the captured browser's stable query
 // parameters (slack_route, _x_csid, ...) when the profile has them.
-function browserApiUrl(config: BrowserAuthConfig, method: string): string {
-  const url = `${config.workspace_url}/api/${method}`;
+// `origin` is the validated workspace origin (browserOriginOf), never the raw
+// stored URL, so a tampered workspace_url cannot redirect the session (#513).
+function browserApiUrl(origin: string, config: BrowserAuthConfig, method: string): string {
+  const url = `${origin}/api/${method}`;
   const query = new URLSearchParams(config.browser_request?.query ?? {}).toString();
   return query ? `${url}?${query}` : url;
 }
@@ -334,6 +389,13 @@ export const UNREAD_MESSAGES_AUTH_MESSAGE = 'Reading unread messages (--messages
 export const EMOJI_WRITE_AUTH_MESSAGE =
   'Managing custom emoji (emoji add/remove) requires browser authentication; ' +
   'sign in with a browser session (slackcli auth login-auto or auth login-browser)';
+
+// A saved.list view, as the web client's Later tabs request it. Only the
+// ones slackcli reads are listed.
+export type SavedListFilter = 'completed';
+
+// saved.list answers invalid_arguments to a `limit` above 50.
+const SAVED_LIST_MAX_LIMIT = 50;
 
 // Later-list writes use Slack's web-client saved.add/saved.update/saved.delete
 // endpoints, which authenticate with a browser session; an app token has no
@@ -410,15 +472,35 @@ function summarizeScheduledPage(
   return { summaries, skipped };
 }
 
+// The canonical workspace origin of a browser config, or an InvalidInputError
+// naming the profile when its URL is not an https slack.com workspace origin.
+// The URL itself is not echoed: it may be whatever a tampered file holds.
+function browserOriginOf(config: BrowserAuthConfig): string {
+  const origin = slackWorkspaceOrigin(config.workspace_url);
+  if (origin) return origin;
+  const name = config.profile ?? config.workspace_name;
+  throw new InvalidInputError(
+    `Workspace "${name}" has an unsafe workspace URL: it must be an https slack.com workspace origin such as https://acme.slack.com. No request was sent.`,
+    'Sign in again with: slackcli auth login-auto, or slackcli auth login-browser --workspace-url https://<team>.slack.com',
+  );
+}
+
 export class SlackClient {
   private readonly config: WorkspaceConfig;
   private readonly webClient?: WebClient;
   private readonly rateLimiter: RateLimiter;
   private readonly sleep: (ms: number) => Promise<void>;
   private readonly retryOptions: RetryOptions;
+  // The only host the browser transport sends the session cookie and token to.
+  private readonly browserOrigin?: string;
 
   constructor(config: WorkspaceConfig, options: SlackClientOptions = {}) {
     this.config = config;
+    // Checked here, before any request can be built, so manual login, auto
+    // capture and a stored profile all pass the same gate (#513).
+    if (config.auth_type === 'browser') {
+      this.browserOrigin = browserOriginOf(config);
+    }
     this.rateLimiter = options.rateLimiter ?? slackRateLimiter;
     this.sleep = options.sleep ?? defaultSleep;
     this.retryOptions = resolveRetryOptions(options.retry);
@@ -567,14 +649,14 @@ export class SlackClient {
       throw new Error('Invalid auth type');
     }
 
-    const url = browserApiUrl(this.config, method);
+    const url = browserApiUrl(this.browserOrigin as string, this.config, method);
 
     // A profile saved with its browser's request sends that browser's headers
-    // and cookies; one saved without sends the xoxd token as the only cookie.
+    // and cookies; one saved without sends the session cookies alone.
     const baseHeaders: Record<string, string> = browserSnapshotHeaders(this.config) ?? {
-      'Cookie': `d=${encodeURIComponent(this.config.xoxd_token)}`,
+      'Cookie': buildBrowserCookieHeader(this.config),
       'Origin': SLACK_WEB_ORIGIN,
-      'User-Agent': 'Mozilla/5.0 (compatible; SlackCLI/0.1.0)',
+      'User-Agent': browserUserAgent(this.config),
     };
 
     // A Blob param (e.g. emoji.add's image) means a multipart upload; see
@@ -586,7 +668,7 @@ export class SlackClient {
 
     let response: Response;
     try {
-      response = await fetch(url, { method: 'POST', headers, body });
+      response = await fetch(url, { method: 'POST', headers, body, redirect: 'manual' });
     } catch (error: any) {
       // No response at all: the request may or may not have reached Slack.
       throw new SlackTransportError(`Slack API error: ${error?.message}`, undefined, undefined, true);
@@ -656,10 +738,18 @@ export class SlackClient {
   async postMessage(channel: string, text: string, options: {
     thread_ts?: string;
     blocks?: Array<Record<string, unknown>>;
+    // Also post a thread reply to the channel ("Also send to #channel").
+    reply_broadcast?: boolean;
+    unfurl_links?: boolean;
+    unfurl_media?: boolean;
   } = {}): Promise<any> {
     const params: Record<string, any> = { channel, text };
     if (options.thread_ts) params.thread_ts = options.thread_ts;
     if (options.blocks) params.blocks = options.blocks;
+    if (options.reply_broadcast) params.reply_broadcast = true;
+    // Send these only when set: a truthiness guard would drop an explicit false.
+    if (options.unfurl_links !== undefined) params.unfurl_links = options.unfurl_links;
+    if (options.unfurl_media !== undefined) params.unfurl_media = options.unfurl_media;
 
     return this.request('chat.postMessage', params);
   }
@@ -671,11 +761,19 @@ export class SlackClient {
     return this.request('chat.getPermalink', { channel, message_ts: messageTs });
   }
 
-  async updateMessage(channel: string, ts: string, text: string): Promise<any> {
+  async updateMessage(
+    channel: string,
+    ts: string,
+    text: string,
+    blocks?: Array<Record<string, unknown>>,
+  ): Promise<any> {
     // `parse` must be explicit: chat.update defaults it to `client` (unlike
     // chat.postMessage, which defaults to `none`), and that escapes the
     // `<url|label>` markup in the text, so editing a message kills its links.
-    return this.request('chat.update', { channel, ts, text, parse: 'none' });
+    const params: Record<string, any> = { channel, ts, text, parse: 'none' };
+    // With blocks, the text is the notification fallback (as in postMessage).
+    if (blocks) params.blocks = blocks;
+    return this.request('chat.update', params);
   }
 
   async deleteMessage(channel: string, ts: string): Promise<any> {
@@ -693,7 +791,8 @@ export class SlackClient {
   // the Slack UI attaches several files to one post. files.completeUploadExternal
   // takes a `files` array and a single `initial_comment`, so each path gets its
   // own getUploadURLExternal + PUT, then one completeUploadExternal call lists
-  // every uploaded file id against the one comment/thread.
+  // every uploaded file id against the one comment/thread. Without a channel,
+  // completion leaves the files unshared for use in image blocks.
   //
   // All-or-nothing: every path is validated up front, and any failure (a bad
   // path, an upload-URL error, a thrown or non-2xx PUT) throws before
@@ -701,7 +800,7 @@ export class SlackClient {
   // error's type and slackData intact. Slack never shares an upload ticket that
   // completeUpload did not reference, so a mid-way failure leaves no partial
   // message posted.
-  async uploadFilesExternal(channel: string, filePaths: string[], options: {
+  async uploadFilesExternal(channel: string | undefined, filePaths: string[], options: {
     initial_comment?: string;
     thread_ts?: string;
   } = {}): Promise<ExternalUploadCompleteResponse> {
@@ -761,10 +860,8 @@ export class SlackClient {
       uploaded.push({ id: uploadUrlResponse.file_id, title: filename });
     }
 
-    const params: Record<string, string> = {
-      files: JSON.stringify(uploaded),
-      channel_id: channel,
-    };
+    const params: Record<string, string> = { files: JSON.stringify(uploaded) };
+    if (channel !== undefined) params.channel_id = channel;
     if (options.initial_comment) params.initial_comment = options.initial_comment;
     if (options.thread_ts) params.thread_ts = options.thread_ts;
 
@@ -916,18 +1013,23 @@ export class SlackClient {
     });
   }
 
-  // List saved items (browser: saved.list, standard: stars.list)
+  // List saved items (browser: saved.list, standard: stars.list). saved.list
+  // takes its page size as `limit` (at most 50) and ignores `count`; without a
+  // `filter` it returns only uncompleted items (#438). stars.list has no filter.
   async listSavedItems(options: {
     count?: number;
     cursor?: string;
+    filter?: SavedListFilter;
   } = {}): Promise<any> {
     const params: Record<string, any> = {};
-    if (options.count) params.count = options.count;
     if (options.cursor) params.cursor = options.cursor;
 
     if (this.config.auth_type === 'browser') {
+      if (options.count) params.limit = Math.min(options.count, SAVED_LIST_MAX_LIMIT);
+      if (options.filter) params.filter = options.filter;
       return this.request('saved.list', params);
     }
+    if (options.count) params.count = options.count;
     return this.request('stars.list', params);
   }
 
@@ -1295,13 +1397,11 @@ export class SlackClient {
   // response lets callers either buffer textual content or stream binary bytes.
   async fetchFile(url: string): Promise<Response> {
     let currentUrl = assertSlackFileUrl(url);
-    const authHeaders = buildFileAuthHeaders(this.config);
-
     for (let redirects = 0; redirects <= MAX_FILE_REDIRECTS; redirects += 1) {
       // Decided per hop: credentials go only to Slack hosts, never to a
       // redirected download host, and come back if a later hop returns to Slack.
       const response = await fetch(currentUrl, {
-        headers: isSlackHost(currentUrl) ? authHeaders : {},
+        headers: isSlackHost(currentUrl) ? buildFileAuthHeaders(this.config, currentUrl) : {},
         redirect: 'manual',
       });
       // Host only: file paths can carry file names.

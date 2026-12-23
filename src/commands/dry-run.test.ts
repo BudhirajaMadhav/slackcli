@@ -82,6 +82,11 @@ function answer(method: string, params: Record<string, unknown>): unknown {
       return { ok: true, scheduled_messages: [{ id: 'Q0123ABCDEF', channel_id: 'C0123456789', post_at: 1791791400 }] };
     case 'users.lookupByEmail':
       return { ok: true, user: { id: 'U0123456789' } };
+    // messages edit reads the message to keep its image blocks (#591).
+    case 'messages.list':
+      return { ok: true, messages: { C0123456789: [{ ts: '1712345678.000100', text: 'old' }] } };
+    case 'conversations.history':
+      return { ok: true, messages: [{ ts: '1712345678.000100', text: 'old' }] };
     default:
       throw new Error(`unexpected read ${method}`);
   }
@@ -276,6 +281,16 @@ describe('--dry-run', () => {
     ]);
     expect(preview.target).toEqual({ kind: 'channel', id: 'C0123456789', name: '#deploys', thread_ts: '1712345678.000100' });
     expect(preview.payload).toEqual({ text: '*Deploy* done\nsecond line', blocks: [{ type: 'divider' }] });
+  });
+
+  it('shows the unfurl settings in the preview when --no-unfurl is given', async () => {
+    const preview = await runJson(['messages', 'send', '--recipient-id', 'C0123456789', '--message', 'hi', '--no-unfurl']);
+    expect(preview.payload).toEqual({ text: 'hi', unfurl_links: false, unfurl_media: false });
+  });
+
+  it('leaves the unfurl settings out of the preview without --no-unfurl', async () => {
+    const preview = await runJson(['messages', 'send', '--recipient-id', 'C0123456789', '--message', 'hi']);
+    expect(preview.payload).toStrictEqual({ text: 'hi' });
   });
 
   it('previews a file upload with its size and comment', async () => {

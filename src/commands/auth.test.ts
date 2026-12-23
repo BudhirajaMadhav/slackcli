@@ -171,6 +171,40 @@ describe('auth whoami', () => {
     return { check, exitCode: process.exitCode };
   }
 
+  describe('a browser session Slack refused with HTTP 401/403 (#568)', () => {
+    const rejected = (status: number, authType: 'browser' | 'standard' = 'browser'): IdentityResult => ({
+      ...profile,
+      auth_type: authType,
+      status: 'unreachable',
+      user_id: 'U1',
+      error: { message: `Slack API error: HTTP error! status: ${status}`, http_status: status },
+    });
+
+    it.each([401, 403])('keeps the HTTP %p and points at login-auto, not the connection', async (status) => {
+      const { exitCode } = await whoami(rejected(status));
+      expect(stdout).toContain('Status: unreachable');
+      expect(stderr).toContain(`Slack API error: HTTP error! status: ${status}`);
+      expect(stderr).toContain('slackcli auth login-auto');
+      expect(stderr).toContain('slackcli auth parse-curl');
+      expect(stderr).not.toContain('Check the connection');
+      expect(exitCode).toBe(1);
+    });
+
+    it('keeps the unreachable JSON result unchanged', async () => {
+      await whoami(rejected(403), ['--json']);
+      expect(JSON.parse(stdout)).toEqual(rejected(403));
+    });
+
+    it.each([
+      ['an app token\'s 403', rejected(403, 'standard')],
+      ['a browser 500', rejected(500)],
+    ] as const)('keeps the connection hint for %s', async (_label, result) => {
+      await whoami(result);
+      expect(stderr).toContain('Check the connection and try again.');
+      expect(stderr).not.toContain('login-auto');
+    });
+  });
+
   it('offers --workspace and --json, with --json off by default', () => {
     expect(longOptions('whoami').sort()).toEqual(['--json', '--workspace']);
     expect(subcommand('whoami')?.options.find((o) => o.long === '--json')?.defaultValue).toBe(false);
@@ -409,5 +443,130 @@ describe('auth list', () => {
     } finally {
       process.exit = originalExit;
     }
+  });
+});
+
+describe('auth parse-curl never prints a token (#514)', () => {
+  // Synthetic, deliberately unusable values. SECRET is the part after the
+  // token-type tag: neither it nor any prefix of it may reach the output.
+  const SECRET = 'Q9leakMARKER514';
+  const xoxd = `xoxd-${SECRET}cookie`;
+  const xoxc = `xoxc-${SECRET}token`;
+  const dbd = 'browser-cookie-secret%2F%3D';
+  const curl = `curl --url 'https://acme.slack.com/api/auth.test' -b 'd=${xoxd}; dbd=${dbd}' --data-raw 'token=${xoxc}'`;
+
+  let stdout: string;
+  let stderr: string;
+
+  beforeEach(() => {
+    stdout = '';
+    stderr = '';
+    spyOn(process.stdout, 'write').mockImplementation(((chunk: string | Uint8Array) => {
+      stdout += chunk.toString();
+      return true;
+    }) as typeof process.stdout.write);
+    spyOn(process.stderr, 'write').mockImplementation(((chunk: string | Uint8Array) => {
+      stderr += chunk.toString();
+      return true;
+    }) as typeof process.stderr.write);
+    spyOn(console, 'log').mockImplementation((...args: unknown[]) => { stdout += `${args.join(' ')}\n`; });
+    spyOn(console, 'error').mockImplementation((...args: unknown[]) => { stderr += `${args.join(' ')}\n`; });
+  });
+
+  afterEach(() => {
+    mock.restore();
+  });
+
+  function expectNoTokenMaterial(): void {
+    const output = stdout + stderr;
+    // The shortest prefix the old preview leaked beyond the type tag.
+    expect(output).not.toContain(SECRET.slice(0, 2));
+    expect(output).not.toContain('MARKER514');
+    expect(output).not.toContain(dbd);
+  }
+
+  it('reports presence and length, and a placeholder-only hint, without --login', async () => {
+    const authenticate = spyOn(authLib, 'authenticateBrowser');
+    await createAuthCommand().parseAsync(['parse-curl', curl], { from: 'user' });
+
+    expectNoTokenMaterial();
+    expect(authenticate).not.toHaveBeenCalled();
+    expect(stdout).toContain(`xoxd: found (${xoxd.length} chars)`);
+    expect(stdout).toContain(`xoxc: found (${xoxc.length} chars)`);
+    expect(stdout).toContain('dbd cookie found');
+    expect(stdout).toContain('slackcli auth parse-curl --login');
+    expect(stdout).toContain('--xoxd="<xoxd-token>"');
+    expect(stdout).toContain('--xoxc="<xoxc-token>"');
+    expect(stdout).toContain('--workspace-url="https://acme.slack.com"');
+  });
+
+  it('prints no token when --login succeeds', async () => {
+    const authenticate = spyOn(authLib, 'authenticateBrowser').mockResolvedValue({
+      config: { workspace_id: 'T01234567', workspace_name: 'acme' },
+      profileKey: 'acme',
+    } as Awaited<ReturnType<typeof authLib.authenticateBrowser>>);
+    await createAuthCommand().parseAsync(['parse-curl', curl, '--login'], { from: 'user' });
+
+    expect(authenticate).toHaveBeenCalledTimes(1);
+    expect(authenticate.mock.calls[0].slice(0, 3)).toEqual([xoxd, xoxc, 'https://acme.slack.com']);
+    expect(authenticate.mock.calls[0][3]).toMatchObject({ dbdCookie: dbd });
+    expect(stdout).toContain('Authenticated as workspace: acme');
+    expect(stdout).not.toContain('<xoxd-token>');
+    expectNoTokenMaterial();
+  });
+
+  it('prints no token when --login fails', async () => {
+    spyOn(authLib, 'authenticateBrowser').mockRejectedValue(new Error('invalid_auth'));
+    const original = process.exit;
+    const exitSpy = mock(() => { throw new Error('exit'); });
+    process.exit = exitSpy as never;
+    try {
+      await expect(
+        createAuthCommand().parseAsync(['parse-curl', curl, '--login'], { from: 'user' }),
+      ).rejects.toThrow('exit');
+    } finally {
+      process.exit = original;
+    }
+
+    expect(exitSpy).toHaveBeenCalledWith(1);
+    expect(stdout + stderr).toContain('invalid_auth');
+    expectNoTokenMaterial();
+  });
+});
+
+// login-browser hands its optional flags to authenticateBrowser() by name (#562).
+describe('auth login-browser', () => {
+  beforeEach(() => {
+    spyOn(console, 'log').mockImplementation(() => {});
+    spyOn(console, 'error').mockImplementation(() => {});
+    spyOn(process.stderr, 'write').mockImplementation((() => true) as typeof process.stderr.write);
+  });
+
+  afterEach(() => {
+    mock.restore();
+  });
+
+  it('passes --workspace-name, --profile and the secret backend as options', async () => {
+    const authenticate = spyOn(authLib, 'authenticateBrowser').mockResolvedValue({
+      config: { workspace_id: 'T01234567', workspace_name: 'Acme Ops', auth_type: 'browser', workspace_url: 'https://acme.slack.com' },
+      profileKey: 'work',
+    } as Awaited<ReturnType<typeof authLib.authenticateBrowser>>);
+
+    await createAuthCommand().parseAsync([
+      'login-browser',
+      '--xoxd', 'xoxd-DUMMYAUDIT',
+      '--xoxc', 'xoxc-DUMMYAUDIT',
+      '--workspace-url', 'https://acme.slack.com',
+      '--workspace-name', 'Acme Ops',
+      '--profile', 'work',
+    ], { from: 'user' });
+
+    expect(authenticate).toHaveBeenCalledTimes(1);
+    expect(authenticate.mock.calls[0]).toEqual([
+      'xoxd-DUMMYAUDIT',
+      'xoxc-DUMMYAUDIT',
+      'https://acme.slack.com',
+      { workspaceName: 'Acme Ops', profile: 'work', secretBackend: 'file' },
+    ]);
   });
 });

@@ -512,6 +512,130 @@ describe('formatMessage file display', () => {
   });
 });
 
+describe('formatMessage table display', () => {
+  const users = new Map<string, SlackUser>([
+    ['U1', { id: 'U1', name: 'alice', real_name: 'Alice' }],
+  ]);
+  const raw = (text: string) => ({ type: 'raw_text', text });
+  const table = (rows: unknown[][]) => ({ type: 'table', block_id: 'b1', rows });
+
+  it('prints a table from attachments after the message text, before the ts line (#446)', () => {
+    const msg: SlackMessage = {
+      type: 'message', user: 'U1', text: "I'll post here too:", ts: '1700000000.000100',
+      attachments: [{ id: 1, blocks: [table([
+        [
+          { type: 'rich_text', elements: [{ type: 'rich_text_section', elements: [{ type: 'text', text: 'Header A', style: { bold: true } }] }] },
+          { type: 'rich_text', elements: [{ type: 'rich_text_section', elements: [{ type: 'text', text: 'Header B', style: { bold: true } }] }] },
+        ],
+        [raw('Row 1 col A'), raw('Row 1 col B')],
+      ])] }],
+    };
+    const lines = formatMessage(msg, users).split('\n');
+    const text = lines.indexOf("  I'll post here too:");
+    expect(lines.slice(text + 1, text + 3)).toEqual([
+      '  Header A    | Header B',
+      '  Row 1 col A | Row 1 col B',
+    ]);
+    expect(lines[text + 3]).toContain('ts: 1700000000.000100');
+  });
+
+  it('prints a table from blocks', () => {
+    const msg: SlackMessage = {
+      type: 'message', user: 'U1', text: 'see below', ts: '1700000000.000100',
+      blocks: [table([[raw('a'), raw('b')]])],
+    };
+    expect(formatMessage(msg, users)).toContain('  a | b\n');
+  });
+
+  it('honours the indent', () => {
+    const msg: SlackMessage = {
+      type: 'message', user: 'U1', text: 'reply', ts: '1700000000.000100',
+      blocks: [table([[raw('a'), raw('b')]])],
+    };
+    expect(formatMessage(msg, users, 4)).toContain('\n      a | b\n');
+  });
+
+  it('separates several tables with a blank line', () => {
+    const msg: SlackMessage = {
+      type: 'message', user: 'U1', text: 'two tables', ts: '1700000000.000100',
+      blocks: [table([[raw('one')]])],
+      attachments: [{ blocks: [table([[raw('two')]])] }],
+    };
+    expect(formatMessage(msg, users)).toContain('  one\n\n  two\n');
+  });
+
+  it('prints nothing extra for blocks without a table', () => {
+    const msg: SlackMessage = {
+      type: 'message', user: 'U1', text: 'plain', ts: '1700000000.000100',
+      blocks: [{ type: 'rich_text', elements: [] }, { type: 'mystery' }],
+      attachments: [{ color: '#ff9900' }],
+    };
+    const plain: SlackMessage = { type: 'message', user: 'U1', text: 'plain', ts: '1700000000.000100' };
+    expect(formatMessage(msg, users)).toBe(formatMessage(plain, users));
+  });
+});
+
+describe('formatMessage legacy attachment display', () => {
+  const users = new Map<string, SlackUser>();
+
+  it('renders an attachment-only bot message instead of an empty body (#555)', () => {
+    const msg: SlackMessage = {
+      type: 'message', bot_id: 'B1', text: '', ts: '1700000000.000100',
+      attachments: [{
+        color: '#ff9900', title: 'Something is firing', title_link: 'https://example.com',
+        text: 'Details line 1\nDetails line 2', fallback: 'Something is firing', footer: 'Example',
+      }],
+    };
+    const lines = formatMessage(msg, users).split('\n');
+    expect(lines.slice(1, 5)).toEqual([
+      '  │ Something is firing (https://example.com)',
+      '  │ Details line 1',
+      '  │ Details line 2',
+      '  │ Example',
+    ]);
+    expect(lines[5]).toContain('ts: 1700000000.000100');
+  });
+
+  it('keeps the message text above the attachment', () => {
+    const msg: SlackMessage = {
+      type: 'message', bot_id: 'B1', text: 'Alert update', ts: '1700000000.000100',
+      attachments: [{ title: 'CPU high' }],
+    };
+    expect(formatMessage(msg, users)).toContain('  Alert update\n  │ CPU high\n');
+  });
+
+  it('honours the indent', () => {
+    const msg: SlackMessage = {
+      type: 'message', bot_id: 'B1', text: '', ts: '1700000000.000100',
+      attachments: [{ text: 'reply body' }],
+    };
+    expect(formatMessage(msg, users, 4)).toContain('\n      │ reply body\n');
+  });
+
+  it('separates several attachments with a blank line', () => {
+    const msg: SlackMessage = {
+      type: 'message', bot_id: 'B1', text: '', ts: '1700000000.000100',
+      attachments: [{ title: 'Alert A' }, { color: '#000' }, { title: 'Alert B' }],
+    };
+    expect(formatMessage(msg, users)).toContain('  │ Alert A\n\n  │ Alert B\n');
+  });
+
+  it('still prints the empty text line when nothing else carries content', () => {
+    const msg: SlackMessage = { type: 'message', bot_id: 'B1', text: '', ts: '1700000000.000100', attachments: [{}] };
+    expect(formatMessage(msg, users).split('\n')[1]).toBe('  ');
+  });
+
+  it('does not repeat a table attachment as its fallback', () => {
+    const msg: SlackMessage = {
+      type: 'message', bot_id: 'B1', text: 'table', ts: '1700000000.000100',
+      attachments: [{ fallback: '[no preview available]', blocks: [{ type: 'table', rows: [[{ type: 'raw_text', text: 'a' }]] }] }],
+    };
+    const output = formatMessage(msg, users);
+    expect(output).not.toContain('no preview');
+    expect(output).toContain('  a\n');
+  });
+});
+
 describe('formatFileSize', () => {
   it('formats 0 bytes', () => {
     expect(formatFileSize(0)).toBe('0 B');
@@ -1096,6 +1220,21 @@ describe('formatIdentity', () => {
   ] as const)('names the %s selection source', (source, label) => {
     const output = formatIdentity({ ...profile, source, status: 'ok', user: 'alice', user_id: 'U123' });
     expect(output).toContain(`  Selected by: ${label}`);
+  });
+
+  it('names the token variable and no stored profile for an env token', () => {
+    const output = formatIdentity({
+      ...profile,
+      profile: 'SLACK_BOT_TOKEN',
+      auth_type: 'standard',
+      source: 'env_token',
+      status: 'ok',
+      user: 'deploybot',
+      user_id: 'U999',
+      bot_id: 'B42',
+    });
+    expect(output).toContain('  Profile: none (token from the environment, not stored)');
+    expect(output).toContain('  Selected by: env token (SLACK_BOT_TOKEN)');
   });
 
   const authFailure = { code: 'invalid_auth', meaning: 'The stored token is invalid.', fix: 'slackcli auth login-auto' };

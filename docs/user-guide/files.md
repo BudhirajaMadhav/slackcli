@@ -1,9 +1,10 @@
 # Inspect, read and download Slack files
 
-`slackcli files` inspects metadata, prints textual content, and downloads
-Slack-hosted files. Every command accepts a file ID or Slack file URL.
+`slackcli files` inspects metadata, prints textual content and clip
+transcripts, and downloads Slack-hosted files. Every command accepts a file ID
+or Slack file URL.
 
-`files info` and `files read` take [`--fields`](scripting.md#keeping-output-small---fields-and---limit) with
+`files info`, `files read` and `files transcript` take [`--fields`](scripting.md#keeping-output-small---fields-and---limit) with
 `--json` to print only the fields you name (`files info F1234567890 --json --fields id,name,size`).
 
 Reading files requires the `files:read` scope when you use standard
@@ -63,6 +64,61 @@ JSON output has this shape:
 
 `source` is `plain_text` or `original`.
 
+## `files transcript`
+
+```bash
+# Print the transcript of an audio or video clip as text, one cue per line
+slackcli files transcript F1234567890
+
+# Print Slack's WebVTT file as-is, with cue timings
+slackcli files transcript F1234567890 --format vtt
+
+# Return the cues and the full text as JSON
+slackcli files transcript F1234567890 --json
+```
+
+Slack transcribes audio and video clips, such as voice clips posted in a thread.
+`files info --json` shows only a short preview of that transcript
+(`transcription.preview`); `files transcript` downloads the full one from the
+clip's `vtt` URL, with either authentication type.
+
+`--format` is `text` (the default) or `vtt`. Text output removes WebVTT markup
+such as speaker tags and decodes `&amp;`-style references. `vtt` prints Slack's
+file unchanged and cannot be combined with `--json`. A complete transcript with
+no speech prints nothing.
+
+The command fails instead of printing nothing when there is no transcript to
+read:
+
+| Situation | Error code |
+|---|---|
+| Slack is still transcribing the clip (`transcription.status` is `processing`) | `not_found`, with a hint to try again |
+| Slack could not transcribe it (`failed`) | `not_found` |
+| The clip has no transcript (`none`, or no `transcription` at all) | `not_found` |
+| The file is not an audio or video clip | `invalid_input` |
+| The download is a Slack sign-in page | `auth_failed` |
+
+The transcript download is capped at 10 MB, like `files read`.
+
+JSON output has this shape:
+
+```json
+{
+  "id": "F1234567890",
+  "name": "audio_message.m4a",
+  "locale": "en-US",
+  "status": "complete",
+  "cues": [
+    { "start": "00:00:00.000", "end": "00:00:02.500", "text": "So I was thinking" }
+  ],
+  "text": "So I was thinking"
+}
+```
+
+`start` and `end` are written as in the WebVTT file (`hh:mm:ss.ttt`, or
+`mm:ss.ttt`). `text` is every cue's text joined by newlines. `--fields` selects
+fields of each cue: `--json --fields start,text`.
+
 ## `files download`
 
 ```bash
@@ -78,6 +134,10 @@ binary data to text or hold the complete download in memory.
 
 The output path is required. The command refuses to overwrite an existing file.
 Choose another path or remove the existing file before you retry.
+
+On macOS and Linux the downloaded file is created with mode `0600` (readable
+by you only), whatever your umask, because Slack files are workspace content.
+`chmod` it afterwards if you mean to share it. Windows uses the folder's ACLs.
 
 ### Output paths outside the current directory
 

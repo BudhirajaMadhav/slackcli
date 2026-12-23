@@ -18,11 +18,12 @@ import {
   renderJsonError,
   setJsonErrorMode,
 } from './command-errors.ts';
-import { SlackClient, SlackTransportError } from './slack-client.ts';
+import { SlackClient, SlackTransportError, browserSessionRejectedHint } from './slack-client.ts';
 import { findActiveDraft, parseDraftLimit, validateSendableDraft } from './drafts.ts';
 import { filterNewerThan } from './poll.ts';
 import { SlackUrlParseError } from './slack-url-parser.ts';
 import type { WorkspaceConfig } from '../types/index.ts';
+import { FAKE_SLACK_ORIGIN, FAKE_SLACK_PRELOAD, FAKE_SLACK_SERVER_ENV, fakeSlackFetch } from '../test-support/fake-slack.ts';
 
 // Short fake tokens only: realistic ones are rejected by push protection.
 const token = (prefix: string, ...parts: string[]) => [prefix, ...parts].join('-');
@@ -71,6 +72,7 @@ describe('classifyError', () => {
     ['not_in_channel', 'permission_denied'],
     ['restricted_action', 'permission_denied'],
     ['enterprise_is_restricted', 'permission_denied'],
+    ['team_is_restricted', 'permission_denied'],
     ['ratelimited', 'rate_limited'],
     ['restricted_too_many', 'rate_limited'],
     ['invalid_ts', 'invalid_input'],
@@ -103,6 +105,28 @@ describe('classifyError', () => {
     expect(result.code as string).toBe(code);
     expect(result.retryable).toBe(retryable as boolean);
     expect(result.slack_error).toBeUndefined();
+  });
+
+  it.each([401, 403])('reports a rejected browser session (HTTP %p) as auth_failed with its hint (#574)', (status) => {
+    const message = `Slack API error: HTTP error! status: ${status}`;
+    const err = new SlackTransportError(message, status, undefined, false, 'log in again', true);
+    expect(classifyError(err)).toEqual({ code: 'auth_failed', message, hint: 'log in again', retryable: false });
+  });
+
+  it.each([401, 403])('keeps an unmarked HTTP %p, as the standard path reports it, as unknown (#574)', (status) => {
+    const message = `Slack API error: An HTTP protocol error occurred: statusCode = ${status}`;
+    const err = new SlackTransportError(message, status, undefined, false);
+    expect(classifyError(err)).toEqual({ code: 'unknown', message, retryable: false });
+  });
+
+  it('carries the hint of an unmarked transport error, keeping its code (#568)', () => {
+    const err = new SlackTransportError('Slack API error: HTTP error! status: 404', 404, undefined, false, 'look here');
+    expect(classifyError(err)).toEqual({
+      code: 'unknown',
+      message: 'Slack API error: HTTP error! status: 404',
+      hint: 'look here',
+      retryable: false,
+    });
   });
 
   it.each([
@@ -208,6 +232,20 @@ describe('renderJsonError', () => {
   });
 });
 
+describe('team_is_restricted (#597)', () => {
+  it('classifies it as permission_denied, keeping slack_error, with the org-login hint', () => {
+    const result = classifyError(slackError('team_is_restricted'));
+    expect(result.code).toBe('permission_denied');
+    expect(result.slack_error).toBe('team_is_restricted');
+    expect(result.hint).toContain('slackcli auth set-default <org-id>');
+    expect(result.hint).toContain('--workspace <org-id>');
+  });
+
+  it('adds no hint for a Slack code without a known fix', () => {
+    expect(classifyError(slackError('channel_not_found')).hint).toBeUndefined();
+  });
+});
+
 describe('failCommand', () => {
   let stdout: string;
   let stderr: string;
@@ -238,6 +276,20 @@ describe('failCommand', () => {
   function fakeSpinner() {
     return { fail: mock((_text?: string) => {}), stop: mock(() => {}) };
   }
+
+  it('shows the team_is_restricted hint in JSON mode ahead of the call site\'s (#597)', () => {
+    failCommand(slackError('team_is_restricted'), { json: true, hint: 'call-site hint' });
+    const { error } = JSON.parse(stderr);
+    expect(error.code).toBe('permission_denied');
+    expect(error.slack_error).toBe('team_is_restricted');
+    expect(error.hint).toContain('slackcli auth set-default <org-id>');
+  });
+
+  it('shows the team_is_restricted hint in text mode ahead of the call site\'s (#597)', () => {
+    failCommand(slackError('team_is_restricted'), { hint: 'call-site hint' });
+    expect(stderr + stdout).toContain('slackcli auth set-default <org-id>');
+    expect(stderr + stdout).not.toContain('call-site hint');
+  });
 
   it('in JSON mode stops the spinner silently and writes only the error object to stderr', () => {
     const spinner = fakeSpinner();
@@ -299,6 +351,53 @@ describe('failCommand', () => {
     expect(process.exitCode).toBe(1);
   });
 
+  describe('a transport error with its own hint (#568)', () => {
+    const rejected = () =>
+      new SlackTransportError('Slack API error: HTTP error! status: 403', 403, undefined, false, 'Run login-auto.', true);
+
+    it('prints the hint under the error line in text mode', () => {
+      const spinner = fakeSpinner();
+      failCommand(rejected(), { spinner: spinner as any, context: 'Failed to list channels' });
+      expect(spinner.fail).toHaveBeenCalledWith('Failed to list channels');
+      expect(stderr).toContain('Error: Slack API error: HTTP error! status: 403');
+      expect(stderr).toContain('Run login-auto.');
+    });
+
+    it('prints the hint after a spinner failed with the message alone', () => {
+      const spinner = fakeSpinner();
+      failCommand(rejected(), { spinner: spinner as any });
+      expect(spinner.fail).toHaveBeenCalledWith('Slack API error: HTTP error! status: 403');
+      expect(stderr).toContain('Run login-auto.');
+    });
+
+    it('wins over the call site\'s hint in text mode, as under --json', () => {
+      failCommand(rejected(), { context: 'x', hint: 'call-site hint' });
+      expect(stderr).toContain('Run login-auto.');
+      expect(stderr).not.toContain('call-site hint');
+    });
+
+    it('leaves the call site\'s hint in place for a transport error without one', () => {
+      failCommand(new SlackTransportError('Slack API error: HTTP error! status: 503', 503, undefined, false), {
+        context: 'x',
+        hint: 'call-site hint',
+      });
+      expect(stderr).toContain('call-site hint');
+    });
+
+    it('puts the hint in the JSON error object', () => {
+      failCommand(rejected(), { json: true, hint: 'fallback' });
+      expect(JSON.parse(stderr)).toEqual({
+        error: { code: 'auth_failed', message: 'Slack API error: HTTP error! status: 403', hint: 'Run login-auto.', retryable: false },
+      });
+    });
+
+    it('prints nothing extra for a transport error without one', () => {
+      const spinner = fakeSpinner();
+      failCommand(new SlackTransportError('Slack API error: fetch failed', undefined, undefined, true), { spinner: spinner as any });
+      expect(stderr).toBe('');
+    });
+  });
+
   it('prints the full three-line authentication message in text mode', () => {
     failCommand(new SlackAuthError('invalid_auth', browserProfile), { context: 'x' });
     expect(stderr).toContain('Authentication failed for profile "acme"');
@@ -321,20 +420,27 @@ describe('JSON error mode', () => {
 describe('classifyError on real browser-transport failures', () => {
   let server: ReturnType<typeof Bun.serve>;
   let reply: () => Response;
+  // Where FAKE_SLACK_ORIGIN is rerouted to; read per call so a test can stop the server.
+  let port: number;
+  const realFetch = globalThis.fetch;
 
   beforeEach(() => {
     server = Bun.serve({ port: 0, hostname: '127.0.0.1', fetch: () => reply() });
+    port = server.port as number;
+    globalThis.fetch = ((input: string | URL | Request, init?: RequestInit) =>
+      fakeSlackFetch(`http://127.0.0.1:${port}`, realFetch)(input, init)) as typeof fetch;
   });
 
   afterEach(async () => {
+    globalThis.fetch = realFetch;
     await server.stop(true);
   });
 
-  function client(url = `http://127.0.0.1:${server.port}`): SlackClient {
+  function client(): SlackClient {
     const config: WorkspaceConfig = {
       workspace_id: 'T1',
       workspace_name: 'Acme Corp',
-      workspace_url: url,
+      workspace_url: FAKE_SLACK_ORIGIN,
       auth_type: 'browser',
       xoxd_token: token('xoxd', 'fake'),
       xoxc_token: token('xoxc', 'fake'),
@@ -363,6 +469,17 @@ describe('classifyError on real browser-transport failures', () => {
     expect(classifyError(err)).toMatchObject({ code: 'auth_failed', slack_error: 'invalid_auth', retryable: false });
   });
 
+  it.each([401, 403])('reports a browser session refused with HTTP %p as auth_failed, with the login hint (#574)', async (status) => {
+    reply = () => new Response('denied', { status });
+    const err = await failure(client().testAuth());
+    expect(classifyError(err)).toEqual({
+      code: 'auth_failed',
+      message: `Slack API error: HTTP error! status: ${status}`,
+      hint: browserSessionRejectedHint(status),
+      retryable: false,
+    });
+  });
+
   it('reports an HTTP 429 as rate_limited and retryable', async () => {
     reply = () => new Response('slow down', { status: 429, headers: { 'retry-after': '1' } });
     const err = await failure(client().testAuth());
@@ -370,9 +487,8 @@ describe('classifyError on real browser-transport failures', () => {
   });
 
   it('reports a connection that never answered as network and retryable', async () => {
-    const port = server.port;
     await server.stop(true);
-    const err = await failure(client(`http://127.0.0.1:${port}`).testAuth());
+    const err = await failure(client().testAuth());
     expect(classifyError(err)).toMatchObject({ code: 'network', retryable: true });
     // Restart so afterEach has a server to stop.
     server = Bun.serve({ port: 0, hostname: '127.0.0.1', fetch: () => reply() });
@@ -405,7 +521,7 @@ describe.skipIf(process.platform === 'win32')('a failing command through the CLI
           T1: {
             workspace_id: 'T1',
             workspace_name: 'example',
-            workspace_url: `http://127.0.0.1:${server.port}`,
+            workspace_url: FAKE_SLACK_ORIGIN,
             auth_type: 'browser',
             xoxd_token: token('xoxd', 'fakecookie'),
             xoxc_token: token('xoxc', 'faketoken'),
@@ -423,12 +539,12 @@ describe.skipIf(process.platform === 'win32')('a failing command through the CLI
 
   // Asynchronous spawn: the stand-in server runs on this process's event loop.
   async function run(args: string[]) {
-    const child = Bun.spawn([process.execPath, 'run', join(root, 'src/index.ts'), ...args], {
+    const child = Bun.spawn([process.execPath, 'run', '--preload', FAKE_SLACK_PRELOAD, join(root, 'src/index.ts'), ...args], {
       cwd: root,
       stdin: 'ignore',
       stdout: 'pipe',
       stderr: 'pipe',
-      env: { ...process.env, HOME: home, SLACKCLI_LOG_LEVEL: 'off', SLACKCLI_NO_UPDATE_NOTIFIER: '1', SLACKCLI_WORKSPACE: '' },
+      env: { ...process.env, [FAKE_SLACK_SERVER_ENV]: `http://127.0.0.1:${server.port}`, HOME: home, SLACKCLI_LOG_LEVEL: 'off', SLACKCLI_NO_UPDATE_NOTIFIER: '1', SLACKCLI_WORKSPACE: '', SLACKCLI_TOKEN: '', SLACK_BOT_TOKEN: '' },
     });
     const [stdout, stderr, code] = await Promise.all([
       new Response(child.stdout).text(),

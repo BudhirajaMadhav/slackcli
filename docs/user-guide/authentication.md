@@ -51,7 +51,7 @@ Useful scopes, by what you want to do:
 |---|---|
 | List channels | `channels:read`, `groups:read`, `im:read`, `mpim:read` |
 | Read history | `channels:history`, `groups:history`, `im:history`, `mpim:history` |
-| Send / edit messages | `chat:write` |
+| Send / edit messages | `chat:write` (an edit that keeps the images of a `--broadcast --file` reply also reads the message, so it needs the conversation type's `*:history` scope) |
 | React | `reactions:write` |
 | Mark a conversation as read | `channels:write`, `groups:write`, `im:write`, `mpim:write` |
 | Upload files | `files:write` |
@@ -108,6 +108,14 @@ prompt.
 - Credentials land in `~/.config/slackcli/workspaces.json` (mode `0600`); the
   profile directory is `0700` on macOS and Linux (Windows uses ACL defaults).
 
+SlackCLI also records the browser's User-Agent and sends it with every request
+on these workspaces, so Slack sees the session used by the browser it belongs to
+(see [why the User-Agent matters](#why-slackcli-reuses-your-browsers-user-agent)).
+
+If the browser has a `dbd` cookie for the workspace's API requests, SlackCLI
+saves it with the other browser credentials. For downloads, SlackCLI uses it
+only on the workspace or `files.slack.com`, within the captured cookie's scope.
+
 Partial success is still success: if one captured workspace has a stale token,
 the others are still saved and the failure is reported.
 
@@ -132,7 +140,7 @@ If you would rather not let SlackCLI drive a browser, copy one Slack API request
 out of DevTools and let it read the tokens from that.
 
 In DevTools → Network, right-click any Slack API request → **Copy** → **Copy as
-cURL**, then:
+cURL** (in Firefox: **Copy Value** → **Copy as cURL**), then:
 
 ```bash
 # Interactive: paste, then press Enter twice (or Ctrl-D)
@@ -147,8 +155,17 @@ cat curl-command.txt | slackcli auth parse-curl --login
 ```
 
 This extracts the workspace URL and name, the `xoxd` token from the cookie
-header, and the `xoxc` token from the request body. Drop `--login` to print what
-was found without saving it.
+header, the `xoxc` token from the request body, and the browser's `User-Agent`
+header. SlackCLI accepts multipart, JSON, and URL-encoded request bodies.
+If the request includes a `dbd` cookie, SlackCLI saves it with the other
+credentials and sends it with browser API requests. A copied cURL does not
+include cookie scope. For downloads, SlackCLI uses the cookie on that
+workspace's origin or `files.slack.com`.
+Drop `--login` to see which credentials SlackCLI found, without saving them.
+
+A copied cURL carries your full session credentials. Pipe it or read it from the
+clipboard rather than pasting it at the prompt, where it stays in your terminal's
+scrollback, and never paste one into an issue, a chat or a log.
 
 It also keeps the rest of the copied request, and every later call replays it:
 
@@ -180,6 +197,19 @@ headers and cookies keeps the session on one client. Two consequences:
 Clipboard reading uses `pbpaste` on macOS, PowerShell on Windows, and
 `xclip`/`xsel` on Linux — install one of those if the clipboard path fails.
 
+### Why SlackCLI reuses your browser's User-Agent
+
+Browser tokens belong to one browser session. If the same session suddenly
+calls Slack from a client with a different User-Agent, workspaces with stricter
+session security can treat it as a stolen session and sign you out everywhere,
+desktop app included. So `login-auto` and `parse-curl` store the browser's
+User-Agent with the workspace (it is not a secret) and reuse it on every API
+call and file download.
+
+Workspaces saved before this was added, and ones added with `login-browser`,
+send SlackCLI's own User-Agent. If Slack signs you out after using SlackCLI, log
+in again with `login-auto` or `parse-curl` to pick up your browser's.
+
 ## 4. Browser session tokens by hand
 
 ```bash
@@ -202,12 +232,65 @@ instead, which keep the browser's headers and cookies
 ([why](#3-parse-a-curl-command)). Logging in with `login-browser` over a profile
 that had them drops them.
 
+`--workspace-url` must be the workspace's own origin, `https://<team>.slack.com`
+(a trailing `/` is fine; Enterprise Grid hosts end in `.enterprise.slack.com`).
+Anything else — `http://`, another host, a port, a path, a query — is refused
+before the tokens are sent anywhere, because this URL is where the CLI sends
+your session cookie. The same check runs on every command for a stored browser
+profile: one whose URL fails it exits with `invalid_input` until you sign in
+again.
+
+## 5. A token from the environment (nothing stored)
+
+Set `SLACKCLI_TOKEN` (or `SLACK_BOT_TOKEN`) to a standard app token and every
+command uses it, with no `auth login` and nothing written to
+`~/.config/slackcli` or the secret store:
+
+```bash
+export SLACK_BOT_TOKEN=xoxb-your-bot-token
+slackcli auth whoami
+slackcli conversations list --json
+```
+
+- **Variables**: `SLACKCLI_TOKEN` is the CLI's own name; `SLACK_BOT_TOKEN` is
+  the conventional one many tools and sandbox providers already set. When both
+  are set, `SLACKCLI_TOKEN` wins. An empty or whitespace-only value counts as
+  unset. `SLACK_TOKEN` is not read.
+- **Precedence**: `--workspace` > `SLACKCLI_WORKSPACE` > token variable >
+  stored default. An explicit selector always means a stored profile, so the
+  token never overrides one, and an unknown selector is still an error. With
+  neither set, the token is used **even when a stored default exists** — so
+  exporting `SLACK_BOT_TOKEN` for another tool switches slackcli to it too.
+  `auth whoami` shows which one is in effect (`Selected by: env token
+  (SLACK_BOT_TOKEN)`).
+- **Process environment only**: SlackCLI reads these variables, and
+  `SLACKCLI_WORKSPACE`, from its own environment, never from a `.env` file. A
+  project's `.env` with a `SLACK_BOT_TOKEN` for the app developed there does
+  not switch slackcli to that bot when you run it in that directory. To use a
+  value from a `.env` on purpose, export it first (`set -a; . ./.env; set +a`).
+  This applies to the installed binary; `bun run dev` from a source checkout
+  still loads `.env`, because the Bun runtime does.
+- **Workspace**: every run makes one `auth.test` call, and the workspace, user
+  and token type (bot when Slack reports a `bot_id`, user otherwise) come from
+  its answer. The value needs no `xoxb-`/`xoxp-` prefix, so a placeholder that a
+  sandbox proxy swaps for the real token on its way to Slack works.
+- **A refused token** fails the command with `auth_failed`:
+  `Slack rejected the token in SLACK_BOT_TOKEN (invalid_auth).` The message
+  names the variable, never its value; the token is never printed or logged.
+- Standard tokens only. Browser session tokens (`xoxc`/`xoxd`) are not read
+  from the environment, and `auth list`, `set-default`, `remove`, `logout` and
+  the login commands still work on stored profiles only.
+- The update notice keeps its own cache in `~/.config/slackcli`. Set
+  `SLACKCLI_NO_UPDATE_NOTIFIER=1` (or `CI`) to leave that directory untouched
+  entirely.
+
 ## Check who you are signed in as
 
 `auth whoami` answers "which workspace and which user is the CLI acting as, and
 do the credentials still work?". It picks the profile the same way every other
-command does (`--workspace`, then `SLACKCLI_WORKSPACE`, then the stored
-default), makes one `auth.test` call to Slack, and prints the result:
+command does (`--workspace`, then `SLACKCLI_WORKSPACE`, then a
+[token variable](#5-a-token-from-the-environment-nothing-stored), then the
+stored default), makes one `auth.test` call to Slack, and prints the result:
 
 ```bash
 slackcli auth whoami
@@ -225,7 +308,9 @@ Acme Corp
   Status: verified
 ```
 
-`Selected by` is `--workspace flag`, `SLACKCLI_WORKSPACE`, or `stored default`.
+`Selected by` is `--workspace flag`, `SLACKCLI_WORKSPACE`, `env token
+(<VARIABLE>)`, or `stored default`. With an env token, `Profile` reads `none
+(token from the environment, not stored)`.
 The user is the one Slack reports for the credentials; for a bot token that is
 the bot user, shown with its bot ID.
 
@@ -235,12 +320,14 @@ There are three outcomes, and the exit code tells them apart from success:
 |---|---|---|---|
 | `verified` | `ok` | `0` | Slack accepted the credentials |
 | `authentication failed (<code>)` | `auth_failed` | `1` | Slack refused them. The meaning and the `To fix:` command follow — the same ones as in [troubleshooting](troubleshooting.md#authentication-failed-for-profile--invalid_auth-not_authed-token_expired-token_revoked-account_inactive) |
-| `unreachable` | `unreachable` | `1` | Slack did not answer (no connection, an HTTP error, or a rate limit), so the credentials were **not** checked |
+| `unreachable` | `unreachable` | `1` | Slack did not answer (no connection, an HTTP error, or a rate limit), so the credentials were **not** checked. On a browser login an HTTP `401`/`403` means Slack refused the session, usually because it expired: the hint then says to run `slackcli auth login-auto` again instead of checking the connection |
 
 When the check fails, the stored profile details are still printed, with the
 user ID saved at login if there is one. No workspace configured, an unknown
 selector and an ambiguous one are errors as for any other command (exit code
-`1`, nothing on stdout).
+`1`, nothing on stdout). So is an env token Slack refuses or cannot check:
+there is no stored profile to print, so the command fails with `auth_failed`
+(or the usual network error) instead of reporting a status.
 
 There is no offline mode: the call to Slack is the point. When Slack cannot be
 reached, the check gives up after three retries instead of retrying for
@@ -264,10 +351,10 @@ With `--json`, stdout carries one object in all three outcomes:
 
 | Field | Present | Value |
 |---|---|---|
-| `profile` | always | The profile key the workspace is stored under |
-| `workspace_id`, `workspace_name` | always | As stored at login |
-| `auth_type` | always | `browser` or `standard` |
-| `source` | always | `flag`, `env`, or `default` |
+| `profile` | always | The profile key the workspace is stored under; for `env_token`, the variable's name (`SLACKCLI_TOKEN` or `SLACK_BOT_TOKEN`) |
+| `workspace_id`, `workspace_name` | always | As stored at login; for `env_token`, from `auth.test` |
+| `auth_type` | always | `browser` or `standard` (always `standard` for `env_token`) |
+| `source` | always | `flag` (`--workspace`), `env` (`SLACKCLI_WORKSPACE`), `env_token` (a token variable, nothing stored), or `default` |
 | `status` | always | `ok`, `auth_failed`, or `unreachable` |
 | `user` | `ok` | The user (or bot user) name from Slack |
 | `user_id` | `ok`; otherwise only if stored at login | From Slack when `ok`, else the stored ID |
@@ -363,6 +450,9 @@ slackcli auth logout --keep-browser-session
 
 Workspace metadata (workspace ID/name, auth type, profile) always lives in
 `~/.config/slackcli/workspaces.json` (mode `0600`, inside a `0700` directory).
+On macOS and Linux both modes are enforced on every save, so a copied or
+restored file that came back `0644` is made private again; a config directory
+owned by another user is refused.
 Where the *credentials* themselves live depends on the storage backend — see
 below. Nothing is sent anywhere except Slack.
 
@@ -419,12 +509,13 @@ any point leaves the original untouched, so it is always safe to re-run.
   add/find/delete-generic-password`, service `slackcli`) rather than an FFI
   binding to Security.framework — the same trade-off `cdp-client.ts` makes
   against Playwright, to avoid a new dependency and stay inside the 150MB
-  binary budget. One consequence: `security add-generic-password -w <value>`
-  has no way to pass the secret except as a command-line argument, so it is
-  briefly visible to other processes on the same host via `ps` while the write
-  is in flight (not persisted, not logged, but not hidden from a concurrently
-  running `ps` either). Keychain access itself may prompt for the login
-  password or Touch ID, per your Keychain Access settings for the item.
+  binary budget. A write sends the credential to `security -i` on stdin, so it
+  never appears in a command line that `ps` or a process-auditing tool could
+  see. Keychain access itself may prompt for the login password or Touch ID,
+  per your Keychain Access settings for the item.
+- The Keychain backend only stores credentials made of printable ASCII and no
+  longer than about 4,000 bytes, and refuses a profile name containing a line
+  break or NUL character. Every Slack token fits.
 - The Keychain is not a sandbox against another process running as your user —
   it protects credentials at rest (other users, backups, casual file
   inspection, syncing tools that read `~/.config`), not against something else

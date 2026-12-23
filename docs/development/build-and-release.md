@@ -11,7 +11,7 @@ bun run build:all        # all three
 ```
 
 All of them go through `scripts/build.ts`, a thin wrapper around
-`bun build --compile --minify --bytecode --splitting --format=esm` whose real
+`bun build --compile --no-compile-autoload-dotenv --minify --bytecode --splitting --format=esm` whose real
 jobs are refusing a Bun older than 1.4.1 (see [Why Bun is pinned](#why-bun-is-pinned))
 and injecting the version:
 
@@ -21,7 +21,14 @@ and injecting the version:
 
 A local (untargeted) build also gets `--sourcemap`; cross-compiled targets do
 not. The release workflow calls `bun build` directly with the same flags, so a
-change to them must land in both places.
+change to them must land in both places: the shared flags are `COMPILE_FLAGS`
+in `scripts/build.ts`, and `scripts/build.test.ts` fails when the release
+step's `bun build` line is missing one of them.
+
+`--no-compile-autoload-dotenv` stops the binary from loading a `.env` in the
+directory it runs in, which Bun does by default for standalone executables. A
+project's `.env` would otherwise set `SLACK_BOT_TOKEN` or `SLACKCLI_WORKSPACE`
+and switch slackcli's identity on `cd` (#577).
 
 ### Why bytecode
 
@@ -47,8 +54,13 @@ The few extra MB are well inside the 150 MB budget. Two things to know:
   first release whose `--bytecode` cross-compiles to Windows x64.
 - CI only runs the Linux x64 binary, so `release.yml` runs `--version` and
   `--help` on each binary its own runner can execute (Linux x64, macOS arm64
-  after signing, Windows x64) before uploading it. The matrix `smoke` flag is
-  `false` for cross-arch targets.
+  after signing, Windows x64) before uploading it. `--version` must print the
+  tag's version exactly, or the job fails. The matrix `smoke` flag is `false`
+  for cross-arch targets.
+- The version extraction, build and smoke steps run with `shell: bash` on
+  every runner. Windows runners default to PowerShell, which reads the bash
+  `${GITHUB_REF#refs/tags/v}` as an empty variable; that is how the Windows
+  binary shipped without a version (#443).
 
 ## Versioning
 
@@ -195,7 +207,9 @@ skill that drives the whole sequence. By hand it is:
    `sha256sum`, and publishes a GitHub Release with generated notes. It also
    exposes the four Unix binaries' checksums from that file as job outputs.
 4. **`update-homebrew`** — mints a short-lived token from a GitHub App scoped to
-   `shaharia-lab/homebrew-tap` only, and updates the formula there. The formula
+   `shaharia-lab/homebrew-tap` only, and updates the formula there. The App's
+   credentials are secrets of the `publish` environment, which admits `v*` tags
+   only, so no other branch's workflow can read them. The formula
    `sha256` values come from the `release` job's `checksums.txt` (nothing is
    re-downloaded), and the job fails before writing to the tap if any of them
    is missing or is not a 64-character hex SHA256.
@@ -252,7 +266,7 @@ same.
 
 ## The self-updater
 
-`src/lib/updater.ts` backs `slackcli update`. Four behaviours worth knowing
+`src/lib/updater.ts` backs `slackcli update`. Five behaviours worth knowing
 before you change it:
 
 - It **fails closed** on verification: the release asset's digest must be a
@@ -272,6 +286,14 @@ before you change it:
   there ignores folder ACLs and always reports a folder writable. Tests make a
   folder unwritable with `chmod 0o555` and skip those cases as root or on
   Windows, where mode bits do not apply.
+- `installBinary()` **stages the download next to the binary** (a `mkdtemp`
+  `.slackcli-update-*` folder in the install folder, not `os.tmpdir()`), because
+  `rename()` cannot cross filesystems and a tmpfs `/tmp` made every update fail
+  with `EXDEV` (#440). It moves the old binary to `<binary>.backup`, moves the
+  new one into place, then deletes the backup. If the move into place fails it
+  puts the old binary back, but only when this run moved it aside, so a stale
+  `.backup` from an earlier run is never restored. Tests make a rename fail
+  through its `renameFile` seam.
 - The background check runs at most every 24 hours, caches to
   `~/.config/slackcli/update-check.json`, and prints its notice to **stderr** on
   `beforeExit` — so it never contaminates `--json` on stdout. Its GitHub lookup

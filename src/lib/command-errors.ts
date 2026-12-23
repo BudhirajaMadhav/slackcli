@@ -9,7 +9,7 @@
 import type { Ora } from 'ora';
 import { SlackAuthError } from './auth-errors.ts';
 import { CliError, type ErrorCode } from './cli-errors.ts';
-import { error as printError } from './formatter.ts';
+import { error as printError, hint as printHint } from './formatter.ts';
 import { redactText } from './logs.ts';
 import { SlackTransportError } from './slack-client.ts';
 import { SlackUrlParseError } from './slack-url-parser.ts';
@@ -24,6 +24,8 @@ export interface CommandErrorObject {
   retryable: boolean;
   /** Slack's own error code, verbatim, when Slack returned one. */
   slack_error?: string;
+  /** IDs Slack returned for unshared uploads that may remain after a failure. */
+  file_ids?: string[];
 }
 
 // Slack error codes with a meaning more specific than `unknown`. The five
@@ -55,6 +57,8 @@ const SLACK_CODE_MAP: Readonly<Record<string, ErrorCode>> = {
   no_permission: 'permission_denied',
   permission_denied: 'permission_denied',
   enterprise_is_restricted: 'permission_denied',
+  // messages.list refusing a workspace-level browser login after an Enterprise Grid migration (#597).
+  team_is_restricted: 'permission_denied',
   team_access_not_granted: 'permission_denied',
   ekm_access_denied: 'permission_denied',
   // canvases.*: canvases turned off for the team, or a free-team limit.
@@ -82,6 +86,7 @@ const SLACK_CODE_MAP: Readonly<Record<string, ErrorCode>> = {
   invalid_limit: 'invalid_input',
   invalid_blocks: 'invalid_input',
   invalid_blocks_format: 'invalid_input',
+  invalid_slack_file: 'invalid_input',
   invalid_name: 'invalid_input',
   invalid_users: 'invalid_input',
   msg_too_long: 'invalid_input',
@@ -101,17 +106,29 @@ const SLACK_CODE_MAP: Readonly<Record<string, ErrorCode>> = {
   internal_error: 'network',
 };
 
+// What to do next for a Slack error code, when the fix is the same wherever it
+// happens. Shown in text and `--json` mode, after a transport hint and before
+// the call site's own.
+const SLACK_HINT_MAP: Readonly<Record<string, string>> = {
+  // A workspace-level browser login inside an Enterprise Grid org (#597).
+  team_is_restricted:
+    'This login is a workspace inside an Enterprise org. Log in to the org (see `slackcli auth list`), then run '
+    + '`slackcli auth set-default <org-id>` or pass `--workspace <org-id>`.',
+};
+
 /** Only these can succeed on a plain retry; everything else needs a change first. */
 const RETRYABLE_CODES: ReadonlySet<ErrorCode> = new Set<ErrorCode>(['rate_limited', 'network']);
 
 // Slack's code for a failed call, as both transports attach it (`slackData`).
-function slackErrorOf(err: unknown): string | undefined {
+export function slackErrorOf(err: unknown): string | undefined {
   const code = (err as { slackData?: { error?: unknown } } | null | undefined)?.slackData?.error;
   return typeof code === 'string' && code ? code : undefined;
 }
 
-// A transport failure that never produced a Slack answer.
+// A transport failure that never produced a Slack answer. A browser session
+// Slack refused is an authentication failure, so scripts can renew it (#574).
 function transportCode(err: SlackTransportError): ErrorCode {
+  if (err.sessionRejected) return 'auth_failed';
   if (err.httpStatus === 429) return 'rate_limited';
   if (err.networkError) return 'network';
   if (err.httpStatus !== undefined && err.httpStatus >= 500) return 'network';
@@ -146,10 +163,10 @@ function classify(err: unknown): Classified {
   }
   const slackError = slackErrorOf(err);
   if (slackError) {
-    return { code: SLACK_CODE_MAP[slackError] ?? 'unknown', message: messageOf(err), slackError };
+    return { code: SLACK_CODE_MAP[slackError] ?? 'unknown', message: messageOf(err), hint: SLACK_HINT_MAP[slackError], slackError };
   }
   if (err instanceof SlackTransportError) {
-    return { code: transportCode(err), message: messageOf(err) };
+    return { code: transportCode(err), message: messageOf(err), hint: err.hint };
   }
   return { code: 'unknown', message: messageOf(err) };
 }
@@ -186,10 +203,12 @@ export interface FailCommandOptions {
   spinner?: Pick<Ora, 'fail' | 'stop'>;
   /** Text mode: the spinner's failure line, printed above the error. */
   context?: string;
-  /** Text mode: the dim line under the error. Under `--json`, used when the error carries no hint of its own. */
+  /** The dim line under the error in text mode, and `hint` under `--json`; in both, an error's own hint wins (in text mode, only a transport error's). */
   hint?: string;
   /** Replaces the error's own message, in both modes. */
   message?: string;
+  /** Acknowledged unshared uploads when the subsequent send fails. */
+  unsharedFileIds?: readonly string[];
 }
 
 /**
@@ -205,27 +224,43 @@ export interface FailCommandOptions {
  * `{"error":{…}}` object to stderr. stdout is never written.
  */
 export function failCommand(err: unknown, options: FailCommandOptions = {}): void {
-  const { json, spinner, context, hint } = options;
+  const { json, spinner, context, hint, unsharedFileIds } = options;
+  const fileIds = unsharedFileIds && [...new Set(unsharedFileIds)];
   process.exitCode = 1;
 
   if (json) {
     spinner?.stop();
     const classified = classify(err);
-    process.stderr.write(renderJsonError(toErrorObject({
+    const error = toErrorObject({
       ...classified,
       message: options.message ?? classified.message,
       hint: classified.hint ?? hint,
-    })));
+    });
+    if (fileIds) error.file_ids = fileIds;
+    process.stderr.write(renderJsonError(error));
     return;
   }
 
-  const message = options.message ?? messageOf(err);
+  let message = options.message ?? messageOf(err);
+  if (fileIds) {
+    const details = fileIds.length ? `File IDs: ${fileIds.join(', ')}.` : 'Slack returned no file IDs.';
+    message += `\nUploads may remain in Slack. ${details}`;
+  }
+  // A transport error's own hint wins over the call site's, as under --json:
+  // it names the recovery a rejected browser session needs (#568), where a
+  // call site can only offer a generic hint. A Slack code with a known fix
+  // (#597) comes next. No other error's hint reaches text.
+  const slackError = slackErrorOf(err);
+  const textHint = (err instanceof SlackTransportError ? err.hint : undefined)
+    ?? (slackError ? SLACK_HINT_MAP[slackError] : undefined)
+    ?? hint;
   if (spinner && context === undefined) {
     spinner.fail(message);
+    if (textHint) printHint(textHint);
     return;
   }
   spinner?.fail(context);
-  printError(message, hint);
+  printError(message, textHint);
 }
 
 // Set once per run from the program's preAction hook, for the last-resort

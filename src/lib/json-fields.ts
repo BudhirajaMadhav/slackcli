@@ -19,6 +19,7 @@ export const FIELDS_DESCRIPTION = 'With --json, include only these comma-separat
 export const FIELDS_LIST_KEYS = {
   'canvas list': 'canvases',
   'canvas read': null,
+  'canvas comments': 'comments',
   'canvas sections': 'sections',
   'conversations get': 'message',
   'conversations list': 'conversations',
@@ -28,6 +29,7 @@ export const FIELDS_LIST_KEYS = {
   'emoji list': 'emoji',
   'files info': null,
   'files read': null,
+  'files transcript': 'cues',
   'messages list-drafts': 'drafts',
   'messages list-scheduled': 'scheduled_messages',
   'saved list': 'items',
