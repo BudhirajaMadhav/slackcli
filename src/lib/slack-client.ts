@@ -485,6 +485,33 @@ function browserOriginOf(config: BrowserAuthConfig): string {
   );
 }
 
+// Test seam only. Upstream's test suite exercises the request path of browser
+// profiles saved without a captured request, so the test preload in
+// bunfig.toml turns the gate off for it and the gate's own tests turn it back
+// on. No CLI path calls this, and it refuses to run outside `bun test`.
+let fullReplayRequired = true;
+export function setFullReplayRequiredForTests(required: boolean): void {
+  if (process.env.NODE_ENV !== 'test') {
+    throw new Error('setFullReplayRequiredForTests is only for bun test');
+  }
+  fullReplayRequired = required;
+}
+
+// Fork policy: a browser profile calls Slack only with full replay. Enterprise
+// Grid treats a call without the browser's own headers and cookies as a second
+// client, ends the session and signs the user out everywhere, so a profile
+// without the captured request (login-browser, a login-auto capture that missed
+// the request, a profile saved before replay) makes no call at all — not even
+// the verifying auth.test of a login.
+function assertFullReplay(config: BrowserAuthConfig): void {
+  if (!fullReplayRequired || (config.browser_request && config.cookie_header)) return;
+  const name = config.profile ?? config.workspace_name ?? 'this workspace';
+  throw new InvalidInputError(
+    `Workspace "${name}" has no captured browser request, so its calls cannot replay the browser. No request was sent.`,
+    'Sign in again with: slackcli auth parse-curl --login',
+  );
+}
+
 export class SlackClient {
   private readonly config: WorkspaceConfig;
   private readonly webClient?: WebClient;
@@ -500,6 +527,7 @@ export class SlackClient {
     // capture and a stored profile all pass the same gate (#513).
     if (config.auth_type === 'browser') {
       this.browserOrigin = browserOriginOf(config);
+      assertFullReplay(config);
     }
     this.rateLimiter = options.rateLimiter ?? slackRateLimiter;
     this.sleep = options.sleep ?? defaultSleep;

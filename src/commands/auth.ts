@@ -71,6 +71,8 @@ const HELP = {
       'Pass tokens from environment variables, not as literals: a literal lands in shell history.',
       'Browser session tokens unlock browser-only commands (drafts) and let "conversations get" find a thread reply; "auth extract-tokens" shows where to find them.',
       '--profile and --secret-backend work as for "auth login".',
+      'This build refuses it: two tokens alone carry no browser request to replay, and a browser profile calls Slack ' +
+        'only with full replay. Use "auth parse-curl --login" instead.',
     ],
   },
   loginAuto: {

@@ -1,0 +1,4 @@
+[test]
+# Fork: SlackClient refuses a browser profile without a captured request. This
+# preload turns that gate off for upstream's tests; see the file for details.
+preload = ["./src/test-support/replay-gate-off.ts"]

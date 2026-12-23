@@ -12,6 +12,16 @@ made — see [architecture](../development/architecture.md#dual-authentication).
 
 ## Which should I use?
 
+> **This fork calls Slack with a browser profile only through full replay.** A
+> browser profile must hold the browser request it was captured from: the full
+> `Cookie` header and the browser's headers (see
+> [parse-curl](#3-parse-a-curl-command)). A profile without one is refused with
+> `invalid_input` before any request is built, the login's own `auth.test`
+> included. This covers `login-browser`, a `login-auto` run that did not catch
+> the request, and profiles saved before replay. Slack Enterprise Grid signs
+> you out everywhere when it sees your session without the browser's headers,
+> so no call is safer than a partial one. Log in with `auth parse-curl --login`.
+
 - You can create (or already have) a Slack app → **standard tokens**. They are
   stable, scoped, and do not expire with your browser session.
 - You cannot get a Slack app approved, or you want the CLI to act as *you* →
@@ -124,7 +134,8 @@ on an API request, `login-auto` keeps that request's headers and the full
 `Cookie` header Chrome sent, and replays them on every call, as
 [`parse-curl`](#3-parse-a-curl-command) does — see there for why. A workspace
 found only in the browser's stored settings, and any workspace when Chrome does
-not report the headers it sent, falls back to the two tokens alone.
+not report the headers it sent, has no request to replay: `login-auto` reports
+it as failed and saves nothing, without calling Slack for it.
 
 **When the saved session has expired.** The browser profile outlives the Slack
 session it holds: Slack can expire or revoke that session (a workspace session
@@ -226,11 +237,10 @@ Where the values come from: open your workspace in a browser, open DevTools
 read `d=xoxd-…` from the `Cookie` header and `"token":"xoxc-…"` from the request
 payload.
 
-`login-browser` stores only the two tokens, and sends them with a minimal set of
-headers of its own. On Enterprise Grid use `parse-curl` or `login-auto`
-instead, which keep the browser's headers and cookies
-([why](#3-parse-a-curl-command)). Logging in with `login-browser` over a profile
-that had them drops them.
+This fork refuses `login-browser`: two tokens carry no browser request to
+replay, so it fails with `invalid_input` before it sends them anywhere. Use
+`parse-curl --login`, which keeps the browser's headers and cookies
+([why](#3-parse-a-curl-command)).
 
 `--workspace-url` must be the workspace's own origin, `https://<team>.slack.com`
 (a trailing `/` is fine; Enterprise Grid hosts end in `.enterprise.slack.com`).
