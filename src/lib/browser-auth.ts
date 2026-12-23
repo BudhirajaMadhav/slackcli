@@ -408,6 +408,49 @@ const POLL_INTERVAL_MS = 500;
 /** Ceiling on waiting for additional workspaces to finish booting. */
 const SETTLE_BUDGET_MS = 3_000;
 
+/** How many times capture reloads the page after Slack rotated the session cookie. */
+const ROTATION_RELOADS = 2;
+/** How long one reload waits for requests carrying the new session cookie. */
+const ROTATION_WAIT_MS = 20_000;
+
+/**
+ * Match the intercepted requests to the session cookie, and recover when Slack
+ * rotated the `d` cookie while the client loaded: the requests seen so far
+ * carry the old cookie and the store already holds the new one, so none can be
+ * replayed. Seen live on 2026-12-23 (9 of 9, and 20 of 20, other session).
+ * Reload, so the client sends requests with the new cookie, and match again.
+ */
+async function recaptureAfterRotation(
+  session: CdpSession,
+  interceptors: Interceptors,
+  cookieStore: { xoxd: string; cookies: BrowserCookie[] },
+  { deadline, sleep, now }: { deadline: number; sleep: (ms: number) => Promise<void>; now: () => number },
+): Promise<{ xoxd: string; cookies: BrowserCookie[] }> {
+  let store = cookieStore;
+  let rotated = interceptors.attach(store.xoxd);
+  for (let reload = 1; rotated.length > 0 && reload <= ROTATION_RELOADS && now() < deadline; reload += 1) {
+    logger.info('Session cookie changed during capture for {count} workspaces; reloading ({reload} of {max})', {
+      count: rotated.length,
+      reload,
+      max: ROTATION_RELOADS,
+    });
+    for (const origin of rotated) interceptors.forget(origin);
+    try {
+      await session.send('Page.reload');
+    } catch (err) {
+      logger.warn('Reload after a session cookie change failed: {error}', { error: errorMessageForLog(err) });
+      break;
+    }
+    const waitUntil = Math.min(deadline, now() + ROTATION_WAIT_MS);
+    while (!rotated.every((origin) => interceptors.ready(origin)) && now() < waitUntil) {
+      await sleep(POLL_INTERVAL_MS);
+    }
+    store = (await readSessionCookies(session)) ?? store;
+    rotated = interceptors.attach(store.xoxd);
+  }
+  return store;
+}
+
 /**
  * Drive an attached CDP session until Slack tokens are captured.
  *
@@ -432,7 +475,7 @@ export async function captureSlackTokens(
   });
 
   const intercepted = new Map<string, CapturedWorkspace>();
-  const attachBrowserRequests = registerInterceptors(session, intercepted, rejected);
+  const interceptors = registerInterceptors(session, intercepted, rejected);
 
   const setupFailure = await startCapture(session, options.startUrl ?? SLACK_CLIENT_URL);
   if (setupFailure) return logFailure(setupFailure);
@@ -480,7 +523,7 @@ export async function captureSlackTokens(
   });
   onProgress('Session detected — reading tokens…');
 
-  const cookieStore = await readSessionCookies(session);
+  let cookieStore = await readSessionCookies(session);
   if (!cookieStore) {
     return logFailure({
       ok: false,
@@ -491,7 +534,7 @@ export async function captureSlackTokens(
     });
   }
 
-  attachBrowserRequests(cookieStore.xoxd);
+  cookieStore = await recaptureAfterRotation(session, interceptors, cookieStore, { deadline, sleep, now });
   const workspaces = mergeWorkspaces([...intercepted.values()], fromLocalConfig)
     .map((workspace) => withWorkspaceCookie(workspace, cookieStore.cookies))
     .map((workspace) => {
@@ -599,11 +642,24 @@ type Candidate = InterceptedRequest & { requestId: unknown; wire?: Record<string
  * wire headers for every request, and a fresh sign-in's first requests can
  * carry a replaced session cookie, so several recent requests are candidates.
  */
+interface Interceptors {
+  /**
+   * Attach to each intercepted workspace the latest request that holds the
+   * session `xoxd`. Returns the workspaces whose requests all carried another
+   * session: Slack rotated the `d` cookie after they went out.
+   */
+  attach: (xoxd: string) => string[];
+  /** Drop a workspace's requests and token, to record them afresh. */
+  forget: (origin: string) => void;
+  /** Whether a workspace has a request with the wire headers Chrome reported. */
+  ready: (origin: string) => boolean;
+}
+
 function registerInterceptors(
   session: CdpSession,
   intercepted: Map<string, CapturedWorkspace>,
   rejected: ReadonlySet<string>
-): (xoxd: string) => void {
+): Interceptors {
   const candidates = new Map<string, Candidate[]>();
   const candidateById = new Map<unknown, Candidate>();
   const earlyWire = new Map<unknown, Record<string, unknown>>();
@@ -653,7 +709,8 @@ function registerInterceptors(
     if (earlyWire.size > WIRE_HEADERS_KEPT) earlyWire.delete(earlyWire.keys().next().value);
   });
 
-  return (xoxd) => {
+  const attach = (xoxd: string): string[] => {
+    const rotated: string[] = [];
     for (const [origin, list] of candidates) {
       const workspace = intercepted.get(origin);
       if (!workspace) continue;
@@ -680,8 +737,20 @@ function registerInterceptors(
         with_wire: list.filter((candidate) => candidate.wire).length,
         outcomes,
       });
+      if (!workspace.browserRequest && outcomes.other_session) rotated.push(origin);
     }
+    return rotated;
   };
+
+  const forget = (origin: string): void => {
+    for (const candidate of candidates.get(origin) ?? []) candidateById.delete(candidate.requestId);
+    candidates.delete(origin);
+    intercepted.delete(origin);
+  };
+
+  const ready = (origin: string): boolean => (candidates.get(origin) ?? []).some((candidate) => candidate.wire);
+
+  return { attach, forget, ready };
 }
 
 /** Enable the CDP domains the capture uses and open Slack. Null on success. */

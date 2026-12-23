@@ -432,6 +432,10 @@ interface FakeRequest {
 
 interface FakeOptions {
   requests?: FakeRequest[];
+  /** Emitted on each Page.reload, in turn: the requests a reloaded client sends. */
+  reloads?: FakeRequest[][];
+  /** Counts the reloads the capture asked for. */
+  reloadCount?: { n: number };
   cookies?: Parameters<typeof extractXoxdFromCookies>[0];
   localConfig?: string | null;
   /** What `navigator.userAgent` evaluates to in the page. */
@@ -467,10 +471,23 @@ function makeFakeSession(options: FakeOptions = {}): CdpSession {
         throw new Error('CDP Runtime.evaluate failed: Execution context was destroyed');
       }
       if (options.throwOn === method) throw new Error('boom');
+      const emit = (event: string, params: unknown) => {
+        for (const handler of handlers.get(event) ?? []) handler(params);
+      };
+      const emitRequests = (requests: FakeRequest[]) => {
+        for (const { requestId, wireHeaders, wireFirst, ...request } of requests) {
+          const extraInfo = () => wireHeaders && emit('Network.requestWillBeSentExtraInfo', { requestId, headers: wireHeaders });
+          if (wireFirst) extraInfo();
+          emit('Network.requestWillBeSent', { requestId, request });
+          if (!wireFirst) extraInfo();
+        }
+      };
+      if (method === 'Page.reload') {
+        const count = options.reloadCount ?? { n: 0 };
+        emitRequests(options.reloads?.[count.n] ?? []);
+        count.n += 1;
+      }
       if (method === 'Page.navigate') {
-        const emit = (event: string, params: unknown) => {
-          for (const handler of handlers.get(event) ?? []) handler(params);
-        };
         for (const { requestId, wireHeaders, wireFirst, ...request } of options.requests ?? []) {
           const extraInfo = () => wireHeaders && emit('Network.requestWillBeSentExtraInfo', { requestId, headers: wireHeaders });
           if (wireFirst) extraInfo();
@@ -1603,6 +1620,65 @@ describe('browser request capture (login-auto)', () => {
     if (!result.ok) return;
     expect(result.workspaces[0].browserRequest?.cookie).toBe(wire.cookie);
     expect(result.workspaces[0].replayExpiresAt).toBe(1_800_001_800);
+  });
+
+  // Slack rotated the `d` cookie while the client loaded: the requests seen so
+  // far carry the old one and the store already holds the new one.
+  describe('when the session cookie rotates during capture', () => {
+    const OLD = 'b=fakeb; d=xoxd-rotated-away; lc=1';
+    const stale = (id: string) => ({ ...request, requestId: id, wireHeaders: { ...WIRE_HEADERS, cookie: OLD } });
+    const current = (id: string) => ({ ...request, requestId: id, wireHeaders: WIRE_HEADERS });
+
+    it('reloads once and keeps a request that carries the new cookie', async () => {
+      const reloadCount = { n: 0 };
+      const session = makeFakeSession({
+        requests: [stale('a1'), stale('a2')],
+        reloads: [[current('b1')]],
+        reloadCount,
+        cookies: SESSION_COOKIES,
+      });
+
+      const result = await captureSlackTokens(session, captureDeps);
+
+      expect(result.ok).toBe(true);
+      if (!result.ok) return;
+      expect(reloadCount.n).toBe(1);
+      expect(result.xoxd).toBe(SESSION);
+      expect(result.workspaces[0].browserRequest).toStrictEqual(browserRequestFrom(request, WIRE_HEADERS, SESSION)!);
+    });
+
+    it('gives up after two reloads, with no request to replay', async () => {
+      const reloadCount = { n: 0 };
+      const session = makeFakeSession({
+        requests: [stale('a1')],
+        reloads: [[stale('b1')], [stale('c1')], [current('d1')]],
+        reloadCount,
+        cookies: SESSION_COOKIES,
+      });
+
+      const result = await captureSlackTokens(session, captureDeps);
+
+      expect(reloadCount.n).toBe(2);
+      expect(result.ok && result.workspaces[0]?.browserRequest).toBeFalsy();
+    });
+
+    it('does not reload when the requests carry the session', async () => {
+      const reloadCount = { n: 0 };
+      const session = makeFakeSession({ requests: [current('a1')], reloadCount, cookies: SESSION_COOKIES });
+
+      await captureSlackTokens(session, captureDeps);
+
+      expect(reloadCount.n).toBe(0);
+    });
+
+    it('does not reload for a request without wire headers, which a reload does not fix', async () => {
+      const reloadCount = { n: 0 };
+      const session = makeFakeSession({ requests: [{ ...request, requestId: 'a1' }], reloadCount, cookies: SESSION_COOKIES });
+
+      await captureSlackTokens(session, captureDeps);
+
+      expect(reloadCount.n).toBe(0);
+    });
   });
 
   it('never takes the request of another token for the workspace', async () => {

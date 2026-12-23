@@ -154,7 +154,9 @@ on an API request, `login-auto` keeps that request's headers and the full
 [`parse-curl`](#3-parse-a-curl-command) does — see there for why. It uses the
 latest request with that token whose headers Chrome reported and whose `Cookie`
 header holds the session, because a fresh sign-in's first requests can carry a
-session cookie Slack replaces moments later. The diagnostic log
+session cookie Slack replaces moments later. When Slack replaced the session
+cookie after every request seen so far, `login-auto` reloads the page (at most
+twice) and uses a request sent with the new cookie. The diagnostic log
 (`slackcli logs show`) records, per workspace, whether a request was kept and
 counts why the others were not (no headers, no Cookie header, no `d` cookie,
 another session). A workspace
