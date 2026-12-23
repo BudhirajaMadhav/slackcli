@@ -502,6 +502,25 @@ export interface InterceptedRequest {
  * the Cookie header sent does not hold the session cookie read from the
  * store — a request from before the sign-in finished.
  */
+/** Why a request does or does not carry the captured session, for the log. */
+function sessionCookieOutcome(
+  request: InterceptedRequest,
+  wireHeaders: Record<string, unknown> | undefined,
+  xoxd: string
+): 'no_wire_headers' | 'no_cookie_header' | 'no_d_cookie' | 'other_session' | 'session' {
+  if (!wireHeaders) return 'no_wire_headers';
+  const header = Object.entries({ ...request.headers, ...wireHeaders })
+    .find(([name, value]) => name.toLowerCase() === 'cookie' && typeof value === 'string')?.[1] as string | undefined;
+  if (!header) return 'no_cookie_header';
+  const value = /(?:^|;\s*)d=([^;]+)/.exec(header)?.[1];
+  if (!value) return 'no_d_cookie';
+  try {
+    return decodeURIComponent(value) === xoxd ? 'session' : 'other_session';
+  } catch {
+    return 'other_session';
+  }
+}
+
 export function browserRequestFrom(
   request: InterceptedRequest,
   wireHeaders: Record<string, unknown>,
@@ -533,7 +552,11 @@ export function browserRequestFrom(
  */
 const WIRE_HEADERS_KEPT = 200;
 
-/** How many token-carrying requests are kept per workspace as replay candidates. */
+/**
+ * How many token-carrying requests are kept per workspace as replay candidates:
+ * the latest ones, since a fresh sign-in's first calls can carry a `d` cookie
+ * Slack replaces moments later.
+ */
 const CANDIDATES_PER_WORKSPACE = 20;
 
 type Candidate = InterceptedRequest & { requestId: unknown; wire?: Record<string, unknown> };
@@ -545,9 +568,10 @@ type Candidate = InterceptedRequest & { requestId: unknown; wire?: Record<string
  * Writes into the caller's map: the capture reads it after every poll, so
  * the handler and the loop must share the one instance. Returns the step that
  * attaches a recorded request to each workspace, run once the session cookie
- * is known: the first request carrying that token whose wire headers Chrome
+ * is known: the latest request carrying that token whose wire headers Chrome
  * reported and whose Cookie header holds the session. Chrome does not report
- * wire headers for every request, so later requests are candidates too.
+ * wire headers for every request, and a fresh sign-in's first requests can
+ * carry a replaced session cookie, so several recent requests are candidates.
  */
 function registerInterceptors(
   session: CdpSession,
@@ -565,8 +589,6 @@ function registerInterceptors(
 
     const origin = slackOriginFromApiUrl(url);
     if (!origin) return;
-    const list = candidates.get(origin) ?? [];
-    if (list.length >= CANDIDATES_PER_WORKSPACE) return;
 
     const xoxc = extractXoxcFromPostData(postData);
     if (!xoxc || rejected.has(xoxc)) return;
@@ -587,7 +609,9 @@ function registerInterceptors(
       candidate.wire = wire;
       earlyWire.delete(params.requestId);
     }
+    const list = candidates.get(origin) ?? [];
     list.push(candidate);
+    if (list.length > CANDIDATES_PER_WORKSPACE) candidateById.delete(list.shift()?.requestId);
     candidates.set(origin, list);
     candidateById.set(params.requestId, candidate);
   });
@@ -607,19 +631,28 @@ function registerInterceptors(
     for (const [origin, list] of candidates) {
       const workspace = intercepted.get(origin);
       if (!workspace) continue;
-      for (const candidate of list) {
+      // Newest first: the latest request is the likeliest to carry the session
+      // cookie the store holds now.
+      for (const candidate of [...list].reverse()) {
         const browserRequest = candidate.wire && browserRequestFrom(candidate, candidate.wire, xoxd);
         if (browserRequest) {
           workspace.browserRequest = browserRequest;
           break;
         }
       }
-      // Counts only: enough to tell a missing report from a session mismatch.
+      // Counts only, never a value: enough to tell a missing report, a request
+      // sent without the session cookie and one sent with another session apart.
+      const outcomes: Record<string, number> = {};
+      for (const candidate of list) {
+        const outcome = sessionCookieOutcome(candidate, candidate.wire, xoxd);
+        outcomes[outcome] = (outcomes[outcome] ?? 0) + 1;
+      }
       logger.info('Browser request for {workspace_url}: {kept} ({with_wire} of {requests} requests had wire headers)', {
         workspace_url: origin,
         kept: workspace.browserRequest ? 'kept' : 'not kept',
         requests: list.length,
         with_wire: list.filter((candidate) => candidate.wire).length,
+        outcomes,
       });
     }
   };

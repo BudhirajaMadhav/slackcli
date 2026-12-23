@@ -132,10 +132,13 @@ the others are still saved and the failure is reported.
 **The browser's request is kept too.** For each workspace whose token was seen
 on an API request, `login-auto` keeps that request's headers and the full
 `Cookie` header Chrome sent, and replays them on every call, as
-[`parse-curl`](#3-parse-a-curl-command) does — see there for why. When Chrome
-did not report the sent headers for the first such request, a later request
-with the same token is used. The diagnostic log (`slackcli logs show`) records,
-per workspace, whether a request was kept and how many had headers. A workspace
+[`parse-curl`](#3-parse-a-curl-command) does — see there for why. It uses the
+latest request with that token whose headers Chrome reported and whose `Cookie`
+header holds the session, because a fresh sign-in's first requests can carry a
+session cookie Slack replaces moments later. The diagnostic log
+(`slackcli logs show`) records, per workspace, whether a request was kept and
+counts why the others were not (no headers, no Cookie header, no `d` cookie,
+another session). A workspace
 found only in the browser's stored settings, and any workspace when Chrome does
 not report the headers it sent, has no request to replay: `login-auto` reports
 it as failed and saves nothing, without calling Slack for it.

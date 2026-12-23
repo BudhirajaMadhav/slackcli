@@ -1569,6 +1569,27 @@ describe('browser request capture (login-auto)', () => {
     expect(result.workspaces[0].browserRequest).toStrictEqual(browserRequestFrom(later, WIRE_HEADERS, SESSION)!);
   });
 
+  // A fresh sign-in: the client's first calls go out with the `d` cookie Slack
+  // then replaces, so only the latest requests carry the session the store holds.
+  it('uses a recent request when the session cookie changed after the first ones', async () => {
+    const OLD_COOKIE = 'b=fakeb; d=xoxd-old-session; lc=1';
+    const early = Array.from({ length: 30 }, (_, i) => ({
+      ...request,
+      requestId: `old-${i}`,
+      wireHeaders: { ...WIRE_HEADERS, cookie: OLD_COOKIE },
+    }));
+    const session = makeFakeSession({
+      requests: [...early, { ...request, requestId: 'new-1', wireHeaders: WIRE_HEADERS }],
+      cookies: SESSION_COOKIES,
+    });
+
+    const result = await captureSlackTokens(session, captureDeps);
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.workspaces[0].browserRequest).toStrictEqual(browserRequestFrom(request, WIRE_HEADERS, SESSION)!);
+  });
+
   it('never takes the request of another token for the workspace', async () => {
     const other = { ...request, postData: BODY.replace(/xoxc-[a-zA-Z0-9-]+/, 'xoxc-other-0000') };
     const session = makeFakeSession({
