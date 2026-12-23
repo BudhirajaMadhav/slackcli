@@ -1532,6 +1532,60 @@ describe('browser request capture (login-auto)', () => {
     expect(result.workspaces[0].browserRequest).toStrictEqual(browserRequestFrom(request, WIRE_HEADERS, SESSION)!);
   });
 
+  // The Slack client sends hundreds of requests while it loads (images, emoji,
+  // other API calls), and Chrome reports wire headers for each of them.
+  it("keeps the token request's wire headers however many other requests follow it", async () => {
+    const others = Array.from({ length: 500 }, (_, i) => ({
+      url: `https://a.slack-edge.com/img/${i}.png`,
+      requestId: `img-${i}`,
+      wireHeaders: { 'user-agent': 'UA/wire' },
+    }));
+    const session = makeFakeSession({
+      requests: [{ ...request, requestId: 'r1', wireHeaders: WIRE_HEADERS }, ...others],
+      cookies: SESSION_COOKIES,
+    });
+
+    const result = await captureSlackTokens(session, captureDeps);
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.workspaces[0].browserRequest).toStrictEqual(browserRequestFrom(request, WIRE_HEADERS, SESSION)!);
+  });
+
+  it('falls back to a later request with the same token when Chrome reported no wire headers for the first', async () => {
+    const later = { ...request, url: API_URL.replace('client.counts', 'users.prefs.get') };
+    const session = makeFakeSession({
+      requests: [
+        { ...request, requestId: 'r1' },
+        { ...later, requestId: 'r2', wireHeaders: WIRE_HEADERS },
+      ],
+      cookies: SESSION_COOKIES,
+    });
+
+    const result = await captureSlackTokens(session, captureDeps);
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.workspaces[0].browserRequest).toStrictEqual(browserRequestFrom(later, WIRE_HEADERS, SESSION)!);
+  });
+
+  it('never takes the request of another token for the workspace', async () => {
+    const other = { ...request, postData: BODY.replace(/xoxc-[a-zA-Z0-9-]+/, 'xoxc-other-0000') };
+    const session = makeFakeSession({
+      requests: [
+        { ...request, requestId: 'r1' },
+        { ...other, requestId: 'r2', wireHeaders: WIRE_HEADERS },
+      ],
+      cookies: SESSION_COOKIES,
+    });
+
+    const result = await captureSlackTokens(session, captureDeps);
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.workspaces[0].browserRequest).toBeUndefined();
+  });
+
   it('keeps no request when Chrome reported no wire headers, or for a localStorage-only workspace', async () => {
     const session = makeFakeSession({
       requests: [{ ...request, requestId: 'r1' }],

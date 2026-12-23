@@ -526,28 +526,37 @@ export function browserRequestFrom(
 }
 
 /**
- * How many requests' wire headers are kept while waiting for the request they
- * belong to: Chrome does not order the two events, and the client makes
- * hundreds of calls during a sign-in.
+ * How many requests' wire headers are kept while waiting for a request event
+ * that has not arrived yet: Chrome does not order the two events. Wire headers
+ * of a request already known to carry a token are kept apart and never
+ * evicted, however many requests the client makes while it loads.
  */
 const WIRE_HEADERS_KEPT = 200;
 
+/** How many token-carrying requests are kept per workspace as replay candidates. */
+const CANDIDATES_PER_WORKSPACE = 20;
+
+type Candidate = InterceptedRequest & { requestId: unknown; wire?: Record<string, unknown> };
+
 /**
  * Record the first `xoxc-*` token seen on each workspace's API traffic, and the
- * request that carried it.
+ * requests that carried it.
  *
  * Writes into the caller's map: the capture reads it after every poll, so
  * the handler and the loop must share the one instance. Returns the step that
- * attaches each recorded request to its workspace, run once the session
- * cookie is known.
+ * attaches a recorded request to each workspace, run once the session cookie
+ * is known: the first request carrying that token whose wire headers Chrome
+ * reported and whose Cookie header holds the session. Chrome does not report
+ * wire headers for every request, so later requests are candidates too.
  */
 function registerInterceptors(
   session: CdpSession,
   intercepted: Map<string, CapturedWorkspace>,
   rejected: ReadonlySet<string>
 ): (xoxd: string) => void {
-  const sentBy = new Map<string, InterceptedRequest & { requestId: unknown }>();
-  const wireHeaders = new Map<unknown, Record<string, unknown>>();
+  const candidates = new Map<string, Candidate[]>();
+  const candidateById = new Map<unknown, Candidate>();
+  const earlyWire = new Map<unknown, Record<string, unknown>>();
 
   session.on('Network.requestWillBeSent', (params: any) => {
     const url = params?.request?.url;
@@ -555,35 +564,64 @@ function registerInterceptors(
     if (typeof url !== 'string' || typeof postData !== 'string') return;
 
     const origin = slackOriginFromApiUrl(url);
-    if (!origin || intercepted.has(origin)) return;
+    if (!origin) return;
+    const list = candidates.get(origin) ?? [];
+    if (list.length >= CANDIDATES_PER_WORKSPACE) return;
 
     const xoxc = extractXoxcFromPostData(postData);
-    if (xoxc && !rejected.has(xoxc)) {
+    if (!xoxc || rejected.has(xoxc)) return;
+    const known = intercepted.get(origin);
+    // Only requests carrying the recorded token: another token's request
+    // belongs to another session and is never replayed with this one.
+    if (known && known.xoxc !== xoxc) return;
+    if (!known) {
       intercepted.set(origin, { workspaceUrl: origin, xoxc });
-      sentBy.set(origin, { requestId: params.requestId, url, postData, headers: params.request.headers ?? {} });
       logger.debug('xoxc token found on an intercepted API request ({count} workspaces so far)', {
         count: intercepted.size,
       });
     }
+
+    const candidate: Candidate = { requestId: params.requestId, url, postData, headers: params.request.headers ?? {} };
+    const wire = earlyWire.get(params.requestId);
+    if (wire) {
+      candidate.wire = wire;
+      earlyWire.delete(params.requestId);
+    }
+    list.push(candidate);
+    candidates.set(origin, list);
+    candidateById.set(params.requestId, candidate);
   });
 
   session.on('Network.requestWillBeSentExtraInfo', (params: any) => {
     if (params?.requestId === undefined || !params.headers) return;
-    wireHeaders.set(params.requestId, params.headers);
-    if (wireHeaders.size > WIRE_HEADERS_KEPT) wireHeaders.delete(wireHeaders.keys().next().value);
+    const candidate = candidateById.get(params.requestId);
+    if (candidate) {
+      candidate.wire = params.headers;
+      return;
+    }
+    earlyWire.set(params.requestId, params.headers);
+    if (earlyWire.size > WIRE_HEADERS_KEPT) earlyWire.delete(earlyWire.keys().next().value);
   });
 
   return (xoxd) => {
-    for (const [origin, request] of sentBy) {
+    for (const [origin, list] of candidates) {
       const workspace = intercepted.get(origin);
-      const wire = wireHeaders.get(request.requestId);
-      const browserRequest = workspace && wire && browserRequestFrom(request, wire, xoxd);
-      if (browserRequest) workspace.browserRequest = browserRequest;
+      if (!workspace) continue;
+      for (const candidate of list) {
+        const browserRequest = candidate.wire && browserRequestFrom(candidate, candidate.wire, xoxd);
+        if (browserRequest) {
+          workspace.browserRequest = browserRequest;
+          break;
+        }
+      }
+      // Counts only: enough to tell a missing report from a session mismatch.
+      logger.info('Browser request for {workspace_url}: {kept} ({with_wire} of {requests} requests had wire headers)', {
+        workspace_url: origin,
+        kept: workspace.browserRequest ? 'kept' : 'not kept',
+        requests: list.length,
+        with_wire: list.filter((candidate) => candidate.wire).length,
+      });
     }
-    logger.debug('Browser request kept for {kept} of {intercepted} intercepted workspaces', {
-      kept: [...intercepted.values()].filter((workspace) => workspace.browserRequest).length,
-      intercepted: intercepted.size,
-    });
   };
 }
 
