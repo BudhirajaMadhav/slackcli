@@ -92,7 +92,8 @@ describe('full replay gate', () => {
   });
 
   it('refuses a login without a captured request: no auth.test, nothing saved', async () => {
-    const save = spyOn(workspaces, 'addWorkspace');
+    // Mocked, never called through: a broken gate must not write the real config.
+    const save = spyOn(workspaces, 'addWorkspace').mockResolvedValue('T1');
     try {
       const err = await authenticateBrowser('xoxd-FAKE', 'xoxc-FAKE', 'https://acme.slack.com').catch((e) => e);
 
