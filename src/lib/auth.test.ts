@@ -1301,7 +1301,7 @@ describe('getAuthenticatedClient with an env token', () => {
 
   it('builds the client from auth.test without touching the stored profiles', async () => {
     process.env.SLACK_BOT_TOKEN = PLACEHOLDER;
-    const lookups = spyOn(workspaces, 'getWorkspace').mockImplementation(async () => {
+    const lookups = spyOn(workspaces, 'getWorkspaceEntry').mockImplementation(async () => {
       throw new Error('must not read workspaces.json');
     });
     const testAuth = spyOn(SlackClient.prototype, 'testAuth').mockResolvedValue({
@@ -1319,8 +1319,11 @@ describe('getAuthenticatedClient with an env token', () => {
   });
 
   it('uses the stored profile when no token variable is set', async () => {
-    const lookups = spyOn(workspaces, 'getWorkspace').mockResolvedValue({
-      workspace_id: 'T1', workspace_name: 'stored', auth_type: 'standard', token: 'xoxp-storedtoken', token_type: 'user',
+    const lookups = spyOn(workspaces, 'getWorkspaceEntry').mockResolvedValue({
+      key: 'T1',
+      config: {
+        workspace_id: 'T1', workspace_name: 'stored', auth_type: 'standard', token: 'xoxp-storedtoken', token_type: 'user',
+      },
     });
     const testAuth = spyOn(SlackClient.prototype, 'testAuth');
     spies.push(lookups, testAuth);

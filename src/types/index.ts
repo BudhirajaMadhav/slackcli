@@ -76,6 +76,10 @@ export interface BrowserAuthConfig {
   // request (src/lib/user-agent.ts). Not a secret. Absent on workspaces saved
   // before it was captured and on login-browser ones.
   user_agent?: string;
+  // Fork: when the replayed DBSC cookie (`dbd`) expires, in epoch seconds, read
+  // from the login browser's cookie store. Only login-auto captures set it, and
+  // a profile with it is renewed through that browser before it lapses.
+  replay_expires_at?: number;
 }
 
 export type DbdDownloadScope = 'api' | 'workspace' | 'files';

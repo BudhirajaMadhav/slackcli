@@ -22,7 +22,7 @@ import { CliError, InvalidInputError, NotFoundError } from './cli-errors.ts';
 
 const logger = getLogger(['slackcli', 'workspaces']);
 
-const CONFIG_DIR = join(homedir(), '.config', 'slackcli');
+export const CONFIG_DIR = join(homedir(), '.config', 'slackcli');
 const WORKSPACES_FILE = join(CONFIG_DIR, 'workspaces.json');
 
 // Ensure config directory exists, owner-only

@@ -95,6 +95,10 @@ deleted: log in to that workspace again. Details in
   `slackcli auth login-auto --headless`, or re-run `parse-curl` / `login-browser`
   with fresh values.
 - The workspace URL must be `https://yourteam.slack.com`.
+- HTTP 403 about 30 minutes after a `parse-curl --login`, on a workspace with
+  device-bound sessions: the copied `dbd` cookie expired. Log in with
+  `login-auto` instead, which renews it automatically (see
+  [device-bound sessions](authentication.md#2-automatic-browser-login-easiest)).
 - If using SlackCLI signs you out of the desktop app or the browser, log in
   again with `slackcli auth login-auto` or `auth parse-curl`, so SlackCLI uses
   the same User-Agent as your browser session. See

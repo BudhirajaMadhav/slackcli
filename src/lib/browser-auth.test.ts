@@ -1590,6 +1590,21 @@ describe('browser request capture (login-auto)', () => {
     expect(result.workspaces[0].browserRequest).toStrictEqual(browserRequestFrom(request, WIRE_HEADERS, SESSION)!);
   });
 
+  it('records when the replayed DBSC cookie expires, from the cookie store', async () => {
+    const wire = { ...WIRE_HEADERS, cookie: `${COOKIE}; dbd=fakedbd` };
+    const session = makeFakeSession({
+      requests: [{ ...request, requestId: 'r1', wireHeaders: wire }],
+      cookies: [...SESSION_COOKIES, { name: 'dbd', domain: '.slack.com', path: '/', value: 'fakedbd', expires: 1_800_001_800 }],
+    });
+
+    const result = await captureSlackTokens(session, captureDeps);
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.workspaces[0].browserRequest?.cookie).toBe(wire.cookie);
+    expect(result.workspaces[0].replayExpiresAt).toBe(1_800_001_800);
+  });
+
   it('never takes the request of another token for the workspace', async () => {
     const other = { ...request, postData: BODY.replace(/xoxc-[a-zA-Z0-9-]+/, 'xoxc-other-0000') };
     const session = makeFakeSession({

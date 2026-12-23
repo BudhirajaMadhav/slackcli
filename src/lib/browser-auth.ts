@@ -56,6 +56,8 @@ export interface CapturedWorkspace {
    * not report the request's wire headers.
    */
   browserRequest?: CapturedBrowserRequest;
+  /** When the DBSC cookie in `browserRequest` expires (epoch seconds). */
+  replayExpiresAt?: number;
 }
 
 interface BrowserCookie {
@@ -65,6 +67,26 @@ interface BrowserCookie {
   value?: string;
   partitionKey?: { topLevelSite: string; hasCrossSiteAncestor?: boolean };
   partitionKeyOpaque?: boolean;
+  /** Epoch seconds; -1 or absent for a session cookie. */
+  expires?: number;
+}
+
+/**
+ * Slack's Device Bound Session Credentials (DBSC) cookie: Chrome renews it about
+ * every 30 minutes by signing a challenge with a key only Chrome holds, at
+ * https://slack.com/dbsc/RefreshSession. A replayed copy stops working when it
+ * expires, so its expiry is kept with the profile.
+ */
+const DBSC_COOKIE = 'dbd';
+
+/** When the DBSC cookie in a captured Cookie header expires, from the cookie store. */
+export function replayExpiresAt(cookieHeader: string, cookies: BrowserCookie[]): number | undefined {
+  const sent = new RegExp(`(?:^|;\\s*)${DBSC_COOKIE}=([^;]*)`).exec(cookieHeader)?.[1];
+  if (sent === undefined) return undefined;
+  const expiries = cookies
+    .filter((c) => c.name === DBSC_COOKIE && c.value === sent && typeof c.expires === 'number' && c.expires > 0)
+    .map((c) => c.expires as number);
+  return expiries.length ? Math.min(...expiries) : undefined;
 }
 
 export type CaptureResult =
@@ -471,7 +493,11 @@ export async function captureSlackTokens(
 
   attachBrowserRequests(cookieStore.xoxd);
   const workspaces = mergeWorkspaces([...intercepted.values()], fromLocalConfig)
-    .map((workspace) => withWorkspaceCookie(workspace, cookieStore.cookies));
+    .map((workspace) => withWorkspaceCookie(workspace, cookieStore.cookies))
+    .map((workspace) => {
+      const expiresAt = workspace.browserRequest && replayExpiresAt(workspace.browserRequest.cookie, cookieStore.cookies);
+      return expiresAt === undefined ? workspace : { ...workspace, replayExpiresAt: expiresAt };
+    });
   const userAgent = await readUserAgent(session);
   logger.info('Token capture succeeded: {workspaces} workspaces', {
     workspaces: workspaces.length,

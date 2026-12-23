@@ -1,9 +1,12 @@
 import { getLogger } from '@logtape/logtape';
+import { closeSync, openSync, rmSync, statSync } from 'node:fs';
+import { join } from 'node:path';
 import { SlackClient, SlackTransportError } from './slack-client.ts';
 import { SlackAuthError, describeRejectedLogin, isAuthErrorCode } from './auth-errors.ts';
 import { CliError, InvalidInputError, NotFoundError } from './cli-errors.ts';
 import { errorMessageForLog } from './tildify.ts';
 import {
+  CONFIG_DIR,
   addWorkspace,
   getAllWorkspaceEntries,
   getWorkspace,
@@ -124,6 +127,8 @@ export interface BrowserAuthOptions {
   dbdDownloadScope?: DbdDownloadScope;
   /** The browser's request; the auth.test call and every later call replay its headers and cookies. */
   captured?: CapturedBrowserRequest;
+  /** When the DBSC cookie in `captured` expires (epoch seconds); login-auto only. */
+  replayExpiresAt?: number;
 }
 
 // Authenticate with browser tokens
@@ -139,6 +144,7 @@ export async function authenticateBrowser(
     dbdCookie,
     dbdDownloadScope,
     captured,
+    replayExpiresAt,
   }: BrowserAuthOptions = {},
 ): Promise<AuthResult> {
   // Refused before the tokens go anywhere (#513); the canonical origin is what
@@ -164,6 +170,7 @@ export async function authenticateBrowser(
     ...(dbdCookie !== undefined ? { dbd_cookie: dbdCookie } : {}),
     ...(dbdDownloadScope !== undefined ? { dbd_download_scope: dbdDownloadScope } : {}),
     ...(captured ? { cookie_header: captured.cookie, browser_request: captured.request } : {}),
+    ...(captured && replayExpiresAt !== undefined ? { replay_expires_at: replayExpiresAt } : {}),
   };
   // Stored only when usable, so the client never replays a bad header and the
   // verifying call below already looks like the session's own browser.
@@ -353,6 +360,7 @@ async function enrolCapturedWorkspaces(
           dbdCookie: workspace.dbd,
           dbdDownloadScope: workspace.dbdDownloadScope,
           captured: workspace.browserRequest,
+          replayExpiresAt: workspace.replayExpiresAt,
         },
       );
       saved.push(config);
@@ -567,7 +575,143 @@ export async function getAuthenticatedClient(workspaceIdentifier?: string): Prom
   if (selection.source === 'env_token') {
     return new SlackClient((await workspaceFromEnvToken(selection.envToken)).config);
   }
-  return new SlackClient(await selectWorkspace(selection));
+  const { key, config } = await selectWorkspaceEntry(selection);
+  return new SlackClient(await renewIfDue(key, config));
+}
+
+// ---------------------------------------------------------------------------
+// Fork: renewing a login-auto profile before its DBSC cookie lapses.
+//
+// Slack binds a browser session to the device with DBSC: the `dbd` cookie lives
+// about 30 minutes, and only Chrome can renew it, by signing a challenge with a
+// key it never exports. A replayed copy therefore stops working when it
+// expires, and Slack answers HTTP 403 although the session itself is fine. So a
+// profile that knows when its copy expires (login-auto records it) is renewed
+// shortly before: a headless login-auto for that workspace, in which Chrome
+// refreshes the cookie itself. A lock keeps concurrent slackcli processes from
+// opening the browser profile twice; the ones that wait use the renewed copy.
+// ---------------------------------------------------------------------------
+
+/** Renew this long before the replayed DBSC cookie expires. */
+const RENEW_MARGIN_MS = 5 * 60_000;
+/** Budget for the headless capture of one renewal. */
+const RENEW_TIMEOUT_MS = 90_000;
+/** A lock older than this was left by a process that died mid-renewal. */
+const RENEW_LOCK_STALE_MS = 3 * 60_000;
+
+/** Whether a profile's replayed DBSC cookie expires within the margin. */
+export function renewalDue(config: WorkspaceConfig, now = Date.now()): boolean {
+  return config.auth_type === 'browser'
+    && config.replay_expires_at !== undefined
+    && now >= config.replay_expires_at * 1000 - RENEW_MARGIN_MS;
+}
+
+export interface RenewDeps {
+  now?: () => number;
+  lookup?: (identifier: string) => Promise<ResolvedWorkspace | null>;
+  login?: (options: AutoLoginOptions) => Promise<AutoLoginResult>;
+  lockPath?: string;
+  sleep?: (ms: number) => Promise<void>;
+}
+
+function renewalFailed(config: WorkspaceConfig, reason: string): CliError {
+  logger.warn('Browser session renewal failed for {workspace_id}: {reason}', {
+    workspace_id: config.workspace_id,
+    reason,
+  });
+  const url = config.auth_type === 'browser' ? config.workspace_url : '<workspace url>';
+  return new CliError(
+    'auth_failed',
+    `Could not renew the browser session for "${config.workspace_name}" (${reason}). The command sent nothing to Slack.`,
+    `Sign in again with: slackcli auth login-auto --workspace-url ${url}`,
+  );
+}
+
+/**
+ * The profile to use: `config` itself, or, when its replayed DBSC cookie is
+ * about to expire, the same workspace renewed through the login browser.
+ * Throws instead of returning a copy that would only get HTTP 403.
+ */
+export async function renewIfDue(key: string, config: WorkspaceConfig, deps: RenewDeps = {}): Promise<WorkspaceConfig> {
+  const now = deps.now ?? Date.now;
+  if (config.auth_type !== 'browser' || !renewalDue(config, now())) return config;
+  // ponytail: login-auto saves under the team id, so a profile stored under its
+  // own --profile key is not renewed in place; renew it by hand with login-auto.
+  if (key !== config.workspace_id) {
+    logger.warn('Browser session for {profile_key} is due for renewal but uses a custom profile key', { profile_key: key });
+    return config;
+  }
+  const lookup = deps.lookup ?? getWorkspaceEntry;
+  const login = deps.login ?? authenticateAuto;
+
+  return withRenewLock(deps.lockPath ?? join(CONFIG_DIR, 'renew.lock'), deps.sleep ?? defaultSleep, async () => {
+    // Another process may have renewed it while this one waited for the lock.
+    const current = (await lookup(key))?.config;
+    if (current && !renewalDue(current, now())) return current;
+
+    const started = Date.now();
+    logger.info('Renewing the browser session for {workspace_id}: its DBSC cookie expires soon', {
+      workspace_id: config.workspace_id,
+    });
+    let result: AutoLoginResult;
+    try {
+      result = await login({
+        headless: true,
+        workspaceUrl: config.workspace_url,
+        secretBackend: config.secret_backend ?? 'file',
+        timeoutMs: RENEW_TIMEOUT_MS,
+      });
+    } catch (err) {
+      throw renewalFailed(config, err instanceof AutoLoginError ? err.reason : 'browser_error');
+    }
+    const renewed = result.saved.find((saved) => saved.workspace_id === config.workspace_id);
+    if (!renewed || renewalDue(renewed, now())) {
+      throw renewalFailed(config, renewed ? 'cookie_not_refreshed' : 'not_captured');
+    }
+    logger.info('Renewed the browser session for {workspace_id} in {duration_ms} ms', {
+      workspace_id: config.workspace_id,
+      duration_ms: Date.now() - started,
+    });
+    return renewed;
+  });
+}
+
+const defaultSleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+/** Run `fn` holding an exclusive lock file; wait for, or clear a stale, holder. */
+async function withRenewLock<T>(path: string, sleep: (ms: number) => Promise<void>, fn: () => Promise<T>): Promise<T> {
+  const deadline = Date.now() + RENEW_TIMEOUT_MS + 30_000;
+  for (;;) {
+    try {
+      closeSync(openSync(path, 'wx', 0o600));
+      break;
+    } catch (err: any) {
+      if (err?.code !== 'EEXIST') throw err;
+      let age: number;
+      try {
+        age = Date.now() - statSync(path).mtimeMs;
+      } catch {
+        continue; // released between the two calls
+      }
+      if (age > RENEW_LOCK_STALE_MS) {
+        rmSync(path, { force: true });
+        continue;
+      }
+      if (Date.now() > deadline) {
+        throw new CliError(
+          'auth_failed',
+          'Timed out waiting for another slackcli process to renew the browser session. The command sent nothing to Slack.',
+          'Run the command again.',
+        );
+      }
+      await sleep(500);
+    }
+  }
+  try {
+    return await fn();
+  } finally {
+    rmSync(path, { force: true });
+  }
 }
 
 // `@slack/web-api` retries a dead connection for about thirty minutes by
@@ -584,6 +728,8 @@ export interface IdentityCheckDeps {
   env?: Env;
   lookup?: (identifier?: string) => Promise<ResolvedWorkspace | null>;
   createClient?: (config: WorkspaceConfig) => Pick<SlackClient, 'testAuth'>;
+  /** Renews a profile whose replayed DBSC cookie is about to expire (fork). */
+  renew?: (key: string, config: WorkspaceConfig) => Promise<WorkspaceConfig>;
 }
 
 /**
@@ -603,6 +749,7 @@ export async function checkIdentity(
     env = process.env,
     lookup = getWorkspaceEntry,
     createClient = (config) => new SlackClient(config, { sdkRetries: IDENTITY_CHECK_SDK_RETRIES }),
+    renew = renewIfDue,
   } = deps;
 
   const selector = effectiveSelection(identifier, env);
@@ -629,7 +776,7 @@ export async function checkIdentity(
     });
 
   try {
-    const authTest = await createClient(config).testAuth();
+    const authTest = await createClient(await renew(key, config)).testAuth();
     logOutcome('ok');
     return {
       ...stored,
